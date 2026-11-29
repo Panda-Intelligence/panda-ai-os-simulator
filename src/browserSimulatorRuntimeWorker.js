@@ -32,6 +32,7 @@ const qemuIpcOwner = { instance: null };
 let runtimeManifest = null;
 let qemuModulePromise = null;
 let qemuInstance = null;
+let flushQemuStderr = null;
 const qemuPty = createBrowserQemuPty();
 
 let running = false;
@@ -238,6 +239,8 @@ async function stopRuntime(requestId, emitResult) {
     throw error;
   }
   running = false;
+  qemuPty.flushOutput();
+  if (flushQemuStderr) flushQemuStderr();
   qemuIpcOwner.instance = null;
   qemuInstance = null;
   qemuModulePromise = null;
@@ -352,6 +355,8 @@ function createBrowserQemuPty() {
   const stdin = [];
   const readableListeners = new Set();
   const signalListeners = new Set();
+  let outputDecoder;
+  let pendingOutput = "";
   let termios = {
     iflag: 0,
     oflag: 1,
@@ -383,7 +388,18 @@ function createBrowserQemuPty() {
       if (!Array.isArray(bytes) || bytes.length === 0) {
         return;
       }
-      log(new TextDecoder().decode(new Uint8Array(bytes)));
+      outputDecoder ??= new TextDecoder();
+      pendingOutput += outputDecoder.decode(new Uint8Array(bytes), { stream: true });
+      const end = pendingOutput.lastIndexOf("\n");
+      if (end >= 0) {
+        log(pendingOutput.slice(0, end + 1));
+        pendingOutput = pendingOutput.slice(end + 1);
+      }
+    },
+    flushOutput() {
+      if (outputDecoder) pendingOutput += outputDecoder.decode();
+      if (pendingOutput) log(pendingOutput);
+      pendingOutput = "";
     },
     ioctl(name, value) {
       if (name === "TCGETS") {
@@ -447,6 +463,8 @@ function startQemuMain(instance, firmwarePath, flashImagePath, sdImagePath, cloc
   if (!instance || typeof instance.callMain !== "function") {
     throw new Error("qemu module loaded without callMain");
   }
+  if (flushQemuStderr) flushQemuStderr();
+  flushQemuStderr = installQemuStderr(instance.FS);
 
   const args = [
     "-machine",
@@ -480,6 +498,31 @@ function startQemuMain(instance, firmwarePath, flashImagePath, sdImagePath, cloc
     args.push("-drive", `file=${sdImagePath},if=sd,format=raw`);
   }
   instance.callMain(args);
+}
+
+function installQemuStderr(fs) {
+  const path = "/dev/panda-qemu-stderr";
+  const pending = [];
+  const decoder = new TextDecoder();
+  const flush = () => {
+    if (pending.length) {
+      log(decoder.decode(new Uint8Array(pending)));
+      pending.length = 0;
+    }
+  };
+  fs.close(fs.getStream(2));
+  if (fs.analyzePath(path).exists) fs.unlink(path);
+  fs.createDevice("/dev", "panda-qemu-stderr", undefined, byte => {
+    if (byte === null) {
+      flush();
+      return;
+    }
+    pending.push(byte);
+    if (byte === 10) flush();
+  });
+  const stream = fs.open(path, "w");
+  if (stream.fd !== 2) throw new Error("qemu stderr descriptor unavailable");
+  return flush;
 }
 
 async function fetchFirmware(firmwareUrl) {

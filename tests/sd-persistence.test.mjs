@@ -24,6 +24,7 @@ function harness(write = async () => {}) {
   const saved = [];
   const errors = [];
   const results = [];
+  const outputFlushes = [];
   const timers = new Map();
   let image = Uint8Array.of(1, 2, 3, 4);
   let nextTimer = 0;
@@ -41,6 +42,8 @@ function harness(write = async () => {}) {
     qemuIpcOwner: { instance: runtime },
     qemuModulePromise: Promise.resolve(runtime),
     running: true,
+    qemuPty: { flushOutput: () => outputFlushes.push("stdout") },
+    flushQemuStderr: () => outputFlushes.push("stderr"),
     setInterval(callback) {
       const id = ++nextTimer;
       timers.set(id, callback);
@@ -60,7 +63,7 @@ function harness(write = async () => {}) {
   });
   vm.runInContext(workerCode, context);
   return {
-    context, reads, writes, saved, errors, results, timers, runtime,
+    context, reads, writes, saved, errors, results, timers, runtime, outputFlushes,
     change(value) { image = Uint8Array.of(value, 2, 3, 4); },
   };
 }
@@ -81,6 +84,7 @@ test("slow persistence coalesces repeated interval requests before copying anoth
     assert.equal(h.context.persistActiveSdCard("interval"), first);
   }
   assert.equal(h.reads.length, 1);
+  assert.deepEqual(h.outputFlushes, []);
   assert.equal(h.writes.length, 1);
   release.resolve();
   await first;
@@ -185,6 +189,7 @@ test("stop disables periodic capture and waits for the latest queued SD snapshot
   assert.equal(h.context.qemuInstance, null);
   assert.equal(h.context.running, false);
   assert.deepEqual(h.results, [[42, true, "stopped"]]);
+  assert.deepEqual(h.outputFlushes, ["stdout", "stderr"]);
 });
 
 test("a failed stop preserves the live runtime and resumes periodic persistence for retry", async () => {
@@ -200,6 +205,7 @@ test("a failed stop preserves the live runtime and resumes periodic persistence 
   assert.equal(h.timers.size, 1);
   assert.equal(h.results.length, 0);
   assert.equal(h.context.editableSdCard, null);
+  assert.deepEqual(h.outputFlushes, []);
   fail = false;
   h.change(4);
   await h.context.stopRuntime(44, true);
@@ -207,4 +213,5 @@ test("a failed stop preserves the live runtime and resumes periodic persistence 
   assert.equal(h.timers.size, 0);
   assert.equal(h.context.qemuInstance, null);
   assert.deepEqual(h.results, [[44, true, "stopped"]]);
+  assert.deepEqual(h.outputFlushes, ["stdout", "stderr"]);
 });
