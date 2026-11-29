@@ -47,7 +47,7 @@ async fn fence_transport() -> (
 fn assert_query(query: &debug_transport::OutFrame) {
     assert_eq!(query.channel, CHANNEL_CONTROL);
     assert_eq!(query.flags, 0);
-    assert_eq!(query.payload, [1, 4, 3, 0, 0x67, 0x45, 0x23, 0x01, 0, 0]);
+    assert_eq!(query.payload, [1, 4, 0, 0, 0x67, 0x45, 0x23, 0x01, 0, 0]);
 }
 
 async fn take_query(queries: &mut mpsc::UnboundedReceiver<debug_transport::OutFrame>) {
@@ -59,7 +59,7 @@ async fn take_query(queries: &mut mpsc::UnboundedReceiver<debug_transport::OutFr
 }
 
 fn ack_payload() -> Vec<u8> {
-    vec![1, 0x80, 3, 1, 0x67, 0x45, 0x23, 0x01, 0, 0, 0, 0]
+    vec![1, 0x80, 0, 1, 0x67, 0x45, 0x23, 0x01, 0, 0, 0, 0]
 }
 
 async fn acknowledge(
@@ -417,7 +417,7 @@ async fn gray4_wait_ignores_wrong_binary_acks_and_requires_the_matching_ack() {
     let (writer, mut queries) = fence_transport().await;
     let producer = tokio::spawn(async move {
         take_query(&mut queries).await;
-        for (offset, value) in [(0, 2), (1, 0x81), (2, 4), (4, 0x68)] {
+        for (offset, value) in [(0, 2), (1, 0x81), (2, 3), (2, 4), (4, 0x68)] {
             let mut wrong = ack_payload();
             wrong[offset] = value;
             event_tx
@@ -447,6 +447,41 @@ async fn gray4_wait_ignores_wrong_binary_acks_and_requires_the_matching_ack() {
     assert!(started.elapsed() >= Duration::from_millis(50));
     assert_eq!(last_fb, Some(frame(generation, true, 0x55)));
     producer.await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn gray4_wait_rejects_unknown_transport_device_nak() {
+    let (ctx, generation) = reader_input();
+    complete_reader(&ctx).await;
+    let (event_tx, mut event_rx) = mpsc::unbounded_channel();
+    let (writer, mut queries) = fence_transport().await;
+    let producer = tokio::spawn(async move {
+        take_query(&mut queries).await;
+        let mut nak = ack_payload();
+        nak[3] = 0;
+        nak[8] = 2;
+        event_tx
+            .send(HeadlessEvent::PeripheralControl(nak))
+            .unwrap();
+    });
+    let mut last_fb = Some(frame(generation, true, 0x55));
+    let result = wait(
+        &mut event_rx,
+        &mut last_fb,
+        &ctx,
+        &writer,
+        Duration::from_millis(100),
+    )
+    .await;
+    producer.await.unwrap();
+    let detail = result.unwrap_err().to_string();
+    assert!(detail.contains("Gray4 IPC fence rejected"), "{detail}");
+    assert!(
+        detail.contains(&format!("device 0 request {FENCE_REQUEST_ID}")),
+        "{detail}"
+    );
+    assert!(detail.contains("accepted=0 error=2"), "{detail}");
+    assert_eq!(last_fb, Some(frame(generation, true, 0x55)));
 }
 
 #[tokio::test(start_paused = true)]
