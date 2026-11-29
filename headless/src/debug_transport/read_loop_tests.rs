@@ -129,6 +129,13 @@ impl ReadLoopFixture {
         );
     }
 
+    fn assert_started(&mut self) {
+        assert!(matches!(
+            self.events.try_recv(),
+            Ok(HeadlessEvent::InjectionStarted)
+        ));
+    }
+
     fn assert_injected(&mut self) {
         assert!(matches!(
             self.events.try_recv(),
@@ -165,6 +172,7 @@ async fn read_loop_drains_all_channels_during_hold_and_preserves_manual_fifo() {
     }
     settle().await;
     fixture.assert_wire(&[(crate::CHANNEL_TOUCH_EVENT, &[1, 2, 0, 3, 0, 0])]);
+    fixture.assert_started();
     let hold_started = Instant::now();
     fixture.send(crate::CHANNEL_FRAMEBUFFER, &[0; 8]);
     // 同一條串流中後面的 control/debug 可見，證明 serial-log payload 已完整排空。
@@ -192,6 +200,7 @@ async fn read_loop_drains_all_channels_during_hold_and_preserves_manual_fifo() {
         (crate::CHANNEL_BUTTON_EVENT, &[4, 1]),
     ]);
     fixture.assert_injected();
+    fixture.assert_started();
     fixture.assert_no_events();
     advance(29).await;
     fixture.assert_wire(&[]);
@@ -203,7 +212,9 @@ async fn read_loop_drains_all_channels_during_hold_and_preserves_manual_fifo() {
         (crate::CHANNEL_TOUCH_EVENT, &[1, 2, 0, 3, 0, 0]),
     ]);
     fixture.assert_injected();
+    fixture.assert_started();
     fixture.assert_injected();
+    fixture.assert_started();
     fixture.assert_no_events();
     advance(250).await;
     fixture.assert_wire(&[]);
@@ -305,6 +316,7 @@ async fn read_loop_abort_cancels_pending_input_without_detaching_worker() {
         .unwrap();
     settle().await;
     fixture.assert_wire(&[(crate::CHANNEL_TOUCH_EVENT, &[1, 2, 0, 3, 0, 0])]);
+    fixture.assert_started();
     fixture.reader_task.abort();
     assert!((&mut fixture.reader_task).await.unwrap_err().is_cancelled());
     advance(1000).await;
@@ -328,6 +340,7 @@ async fn read_loop_propagates_input_writer_failure_without_completion_or_next_co
         .unwrap();
     settle().await;
     fixture.assert_wire(&[(crate::CHANNEL_TOUCH_EVENT, &[1, 2, 0, 3, 0, 0])]);
+    fixture.assert_started();
     fixture.writer.unbind().await;
     advance(250).await;
     let error = (&mut fixture.reader_task).await.unwrap().unwrap_err();

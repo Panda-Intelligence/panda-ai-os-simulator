@@ -991,6 +991,7 @@ struct CapturedFramebuffer {
 enum HeadlessEvent {
     Frame(CapturedFramebuffer),
     PeripheralControl(Vec<u8>),
+    InjectionStarted,
     Injected,
     TouchRead(TouchTap),
     ButtonRead { button_id: u8, pressed: bool },
@@ -2263,7 +2264,7 @@ async fn main() -> Result<()> {
                     Some(HeadlessEvent::PeripheralControl(payload)) => {
                         log_peripheral_control_event(&payload);
                     }
-                    Some(HeadlessEvent::SerialLine) => {}
+                    Some(HeadlessEvent::InjectionStarted) | Some(HeadlessEvent::SerialLine) => {}
                     None => break,
                 }
             }
@@ -2542,6 +2543,9 @@ async fn injection_loop(
                 }
             }
             maybe_cmd = injection_rx.recv(), if manual_input_open => {
+                if maybe_cmd.is_some() {
+                    let _ = event_tx.send(HeadlessEvent::InjectionStarted);
+                }
                 match maybe_cmd {
                     Some(InjectionCommand::TouchTap { x, y }) => {
                         write_touch_tap(&writer, x, y).await?;
@@ -5242,7 +5246,8 @@ async fn wait_for_peripheral_control_ack(
                     return result;
                 }
             }
-            Ok(Some(HeadlessEvent::Injected))
+            Ok(Some(HeadlessEvent::InjectionStarted))
+            | Ok(Some(HeadlessEvent::Injected))
             | Ok(Some(HeadlessEvent::TouchRead(_)))
             | Ok(Some(HeadlessEvent::ButtonRead { .. }))
             | Ok(Some(HeadlessEvent::SerialLine)) => {}
@@ -5310,7 +5315,8 @@ fn drain_pending_e2e_events(
             Ok(HeadlessEvent::PeripheralControl(payload)) => {
                 log_peripheral_control_event(&payload);
             }
-            Ok(HeadlessEvent::Injected)
+            Ok(HeadlessEvent::InjectionStarted)
+            | Ok(HeadlessEvent::Injected)
             | Ok(HeadlessEvent::TouchRead(_))
             | Ok(HeadlessEvent::ButtonRead { .. })
             | Ok(HeadlessEvent::SerialLine) => {}
@@ -5471,6 +5477,8 @@ async fn wait_for_injection(
     let deadline = tokio::time::Instant::now() + timeout;
     let mut frames_drained = 0u64;
     let mut injection_seen = false;
+    let mut injection_started = false;
+    let mut frame_after_start = false;
     loop {
         let now = tokio::time::Instant::now();
         if now >= deadline {
@@ -5484,12 +5492,18 @@ async fn wait_for_injection(
             Ok(Some(HeadlessEvent::Frame(fb))) => {
                 *last_fb = Some(fb);
                 frames_drained += 1;
+                frame_after_start |= injection_started;
                 if injection_seen && wait_for_frame {
                     return Ok(frames_drained);
                 }
             }
+            Ok(Some(HeadlessEvent::InjectionStarted)) => {
+                injection_seen = false;
+                injection_started = true;
+                frame_after_start = false;
+            }
             Ok(Some(HeadlessEvent::Injected)) => {
-                if !wait_for_frame {
+                if !wait_for_frame || frame_after_start {
                     return Ok(frames_drained);
                 }
                 injection_seen = true;
@@ -7944,6 +7958,10 @@ mod tests {
         let down = out_rx.recv().await.unwrap();
         assert_eq!(down.channel, CHANNEL_TOUCH_EVENT);
         assert_eq!(down.payload, vec![1, 120, 0, 160, 0, 0]);
+        assert!(matches!(
+            event_rx.try_recv(),
+            Ok(HeadlessEvent::InjectionStarted)
+        ));
         let hold_started = time::Instant::now();
         let mut packet = vec![CHANNEL_FRAMEBUFFER, 0, 0, 0];
         packet.extend_from_slice(&(framebuffer.len() as u32).to_le_bytes());
@@ -7972,6 +7990,177 @@ mod tests {
         ));
         reader.abort();
         assert!(reader.await.unwrap_err().is_cancelled());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn wait_for_frame_accepts_press_redraw_before_button_release() {
+        let geometry = BoardGeometry {
+            raw_width: 8,
+            raw_height: 8,
+            framebuffer_width: 8,
+            framebuffer_height: 8,
+            framebuffer_format: FramebufferFormat::Mono1,
+            output_width: 8,
+            output_height: 8,
+        };
+        let framebuffer = vec![0x5a; geometry.fb_bytes()];
+        let (host, peer) = tokio::net::UnixStream::pair().unwrap();
+        let mut peer = peer.into_std().unwrap();
+        let (read_half, _write_half) = host.into_split();
+        let writer = debug_transport::HeadlessDebugWriter::new();
+        let (out_tx, mut out_rx) = mpsc::unbounded_channel();
+        writer.bind(out_tx).await;
+        let (event_tx, mut event_rx) = mpsc::unbounded_channel();
+        let (injection_tx, injection_rx) = mpsc::unbounded_channel();
+        let reader = tokio::spawn(read_loop(
+            read_half,
+            event_tx,
+            InjectionPlan {
+                taps: Vec::new(),
+                inject_buttons: Vec::new(),
+                button_hold_ms: 250,
+                post_tap_delay_ms: 0,
+                post_tap_frames_before_buttons: 0,
+                startup_frames_before_input: 1,
+            },
+            injection_rx,
+            geometry,
+            writer,
+            debug_transport::DebugTransportBroker::new(),
+            None,
+            Arc::new(AtomicU64::new(0)),
+        ));
+        injection_tx
+            .send(InjectionCommand::ButtonClick {
+                button_id: 5,
+                hold_ms: Some(250),
+            })
+            .unwrap();
+        let down = out_rx.recv().await.unwrap();
+        assert_eq!(down.channel, CHANNEL_BUTTON_EVENT);
+        assert_eq!(down.payload, vec![5, 1]);
+        let hold_started = time::Instant::now();
+        let mut packet = vec![CHANNEL_FRAMEBUFFER, 0, 0, 0];
+        packet.extend_from_slice(&(framebuffer.len() as u32).to_le_bytes());
+        packet.extend_from_slice(&framebuffer);
+        peer.write_all(&packet).unwrap();
+        let waiter = tokio::spawn(async move {
+            let mut last_fb = None;
+            let result =
+                wait_for_injection(&mut event_rx, &mut last_fb, Duration::from_secs(1), true).await;
+            (result, last_fb)
+        });
+        for _ in 0..256 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(time::Instant::now(), hold_started);
+        assert!(!waiter.is_finished(), "button release is still required");
+        assert!(out_rx.try_recv().is_err());
+        time::advance(Duration::from_millis(250)).await;
+        let up = out_rx.recv().await.unwrap();
+        assert_eq!(up.payload, vec![5, 0]);
+        for _ in 0..256 {
+            tokio::task::yield_now().await;
+        }
+        time::advance(Duration::from_secs(1)).await;
+        let (result, last_fb) = waiter.await.unwrap();
+        reader.abort();
+        assert!(reader.await.unwrap_err().is_cancelled());
+        assert_eq!(
+            result.expect("the press redraw must satisfy waitForFrame after release"),
+            1
+        );
+        assert_eq!(
+            last_fb.unwrap().pixels,
+            framebuffer,
+            "no second redraw is produced on release"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn wait_for_frame_rejects_a_frame_before_the_input_started() {
+        let (event_tx, mut event_rx) = mpsc::unbounded_channel();
+        let mut last_fb = None;
+        event_tx
+            .send(HeadlessEvent::Frame(CapturedFramebuffer {
+                pixels: vec![0x11],
+                format: FramebufferFormat::Mono1,
+                draw_generation: 0,
+            }))
+            .unwrap();
+        event_tx.send(HeadlessEvent::InjectionStarted).unwrap();
+        event_tx.send(HeadlessEvent::Injected).unwrap();
+        let error =
+            wait_for_injection(&mut event_rx, &mut last_fb, Duration::from_millis(20), true)
+                .await
+                .unwrap_err();
+        assert!(error.to_string().contains("framebuffer after injection"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn wait_for_frame_requires_completed_injection_after_an_early_frame() {
+        let (event_tx, mut event_rx) = mpsc::unbounded_channel();
+        let mut last_fb = None;
+        event_tx.send(HeadlessEvent::InjectionStarted).unwrap();
+        event_tx
+            .send(HeadlessEvent::Frame(CapturedFramebuffer {
+                pixels: vec![0x22],
+                format: FramebufferFormat::Mono1,
+                draw_generation: 0,
+            }))
+            .unwrap();
+        let error =
+            wait_for_injection(&mut event_rx, &mut last_fb, Duration::from_millis(20), true)
+                .await
+                .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "timed out waiting for simulator injection"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn wait_for_frame_does_not_reuse_a_previous_injection_frame() {
+        let (event_tx, mut event_rx) = mpsc::unbounded_channel();
+        let mut last_fb = None;
+        event_tx.send(HeadlessEvent::InjectionStarted).unwrap();
+        event_tx
+            .send(HeadlessEvent::Frame(CapturedFramebuffer {
+                pixels: vec![0x33],
+                format: FramebufferFormat::Mono1,
+                draw_generation: 0,
+            }))
+            .unwrap();
+        event_tx.send(HeadlessEvent::InjectionStarted).unwrap();
+        event_tx.send(HeadlessEvent::Injected).unwrap();
+        let error =
+            wait_for_injection(&mut event_rx, &mut last_fb, Duration::from_millis(20), true)
+                .await
+                .unwrap_err();
+        assert!(error.to_string().contains("framebuffer after injection"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn wait_for_frame_does_not_reuse_a_previous_injection_completion() {
+        let (event_tx, mut event_rx) = mpsc::unbounded_channel();
+        let mut last_fb = None;
+        event_tx.send(HeadlessEvent::Injected).unwrap();
+        event_tx.send(HeadlessEvent::InjectionStarted).unwrap();
+        event_tx
+            .send(HeadlessEvent::Frame(CapturedFramebuffer {
+                pixels: vec![0x44],
+                format: FramebufferFormat::Mono1,
+                draw_generation: 0,
+            }))
+            .unwrap();
+        let error =
+            wait_for_injection(&mut event_rx, &mut last_fb, Duration::from_millis(20), true)
+                .await
+                .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "timed out waiting for simulator injection"
+        );
     }
 
     #[tokio::test]
