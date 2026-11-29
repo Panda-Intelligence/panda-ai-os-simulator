@@ -17,6 +17,9 @@ for (let i = 0; i < argv.length; i += 2) {
 if (required.some(key => !options[key])) throw new Error("Usage: bun run prepare:studio --engine-dir DIR --mofei-build DIR --compact-build DIR --source-root DIR --output-dir DIR [--seed-image GENERATED_PUBLIC_SEED]");
 const sha = bytes => createHash("sha256").update(bytes).digest("hex");
 const root = options["--source-root"];
+const releaseConfig = readFileSync(join(root, "apps/panda-os/device/sdkconfig.release"), "utf8");
+const productionRootPublicKeyHex = /^CONFIG_PANDA_APP_PACKAGE_TRUST_ROOT_PUBLIC_KEY_HEX="(04[0-9a-f]{128})"$/m.exec(releaseConfig)?.[1];
+if (!productionRootPublicKeyHex) throw new Error("studio_production_root_missing");
 const sourceRevision = execFileSync("git", ["-C", root, "rev-parse", "HEAD"], { encoding: "utf8" }).trim();
 const engineRoot = options["--engine-dir"];
 const engineIsRaw = existsSync(join(engineRoot, "qemu-wasm-artifacts.json"));
@@ -88,7 +91,7 @@ try {
     run("bash", [join(root, "apps/panda-os/tools/provision-default-fonts.sh"), "--root", resources]);
     run(process.execPath, ["scripts/create-studio-seed.mjs", seed, resources]);
   }
-  run(process.execPath, ["scripts/pack-studio-runtime.mjs", "--qemu-dir", qemu, "--ui-dir", ui, "--sd-image", seed, "--output-dir", options["--output-dir"]]);
+  run(process.execPath, ["scripts/pack-studio-runtime.mjs", "--qemu-dir", qemu, "--ui-dir", ui, "--sd-image", seed, "--output-dir", options["--output-dir"], "--production-root-hex", productionRootPublicKeyHex]);
   // 源码差异也必须包含未提交的新固件文件；Git HEAD 本身不足以描述开发构建。
   const sourcePaths = execFileSync("git", ["-C", root, "ls-files", "--cached", "--others", "--exclude-standard", "--", "apps/panda-os"], { encoding: "utf8" }).trim().split("\n").filter(Boolean).sort();
   const sources = sourcePaths.map(path => ({ path, sha256: sha(readFileSync(join(root, path))) }));

@@ -70,6 +70,7 @@ export function packageExistingRuntime(options) {
   mkdirSync(runtimeDir);mkdirSync(guestDir);
   try {
     const qemu = {};
+    let engineWasm;
     const roles = {script:"qemu-system-xtensa.js",wasm:"qemu-system-xtensa.wasm",worker:"qemu-system-xtensa.worker.js",
       data:"qemu-system-xtensa.data",bootloader:"bootloader.bin",partitionTable:"partition-table.bin",otaData:"ota_data_initial.bin",rom:"esp32s3_rev0_rom.bin"};
     for (const [role,name] of Object.entries(roles)) {
@@ -77,6 +78,7 @@ export function packageExistingRuntime(options) {
       if (!entry && role === "data") continue;
       if (!entry) fail(`missing_${name}`);
       const original = readVerifiedArtifact(qemuDir,entry,role).data;
+      if (role === "wasm") engineWasm = original;
       const bytes = role === "script" ? Buffer.from(patchQemuScriptForBrowserWorker(original.toString("utf8"))) : original;
       qemu[role]=stageBytes(runtimeDir,name,bytes);
     }
@@ -119,6 +121,12 @@ export function packageExistingRuntime(options) {
         const bytes=readVerifiedArtifact(qemuDir,entry,role).data;
         bytesByRole[role]=bytes;
         guest[role]=stageBytes(guestDir,`${profile.id}-${role}`,bytes);
+      }
+      const framebufferSymbols = ["pandaSimulatorPublishFramebuffer", "pandaSimulatorFramebuffer"];
+      const guestSymbols = bytesByRole.symbols.toString("utf8");
+      if (framebufferSymbols.some(name => new RegExp(`\\b${name}\\b`).test(guestSymbols))) {
+        const missing = framebufferSymbols.filter(name => !engineWasm.includes(Buffer.from(name + "\0")));
+        if (missing.length) fail(`engine_guest_framebuffer_symbols_missing:${profile.id}:${missing.join(",")}; rebuild the QEMU WASM engine from current simulator sources`);
       }
       const prov=board.provenance;
       if (!prov || prov.sourceRevision!==source.sourceRevision || prov.board!==board.buildBoard ||
