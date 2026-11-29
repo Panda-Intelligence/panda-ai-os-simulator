@@ -213,6 +213,7 @@ const CHANNEL_SERIAL_COMMAND: u8 = 0x09;
 const PERIPHERAL_CONTROL_VERSION: u8 = 1;
 const PERIPHERAL_CONTROL_ACK: u8 = 0x80;
 const PERIPHERAL_CONTROL_TRACE: u8 = 0x81;
+const PERIPHERAL_CONTROL_TRANSPORT_DEVICE: u8 = 0;
 const PERIPHERAL_CONTROL_STORAGE_DEVICE: u8 = 3;
 const PERIPHERAL_CONTROL_BQ27220_DEVICE: u8 = 4;
 const PERIPHERAL_CONTROL_SX1262_DEVICE: u8 = 5;
@@ -229,7 +230,6 @@ const PERIPHERAL_CONTROL_SET_STATE: u8 = 1;
 const PERIPHERAL_CONTROL_SET_FAULT: u8 = 2;
 const PERIPHERAL_CONTROL_RESET: u8 = 3;
 const PERIPHERAL_CONTROL_QUERY: u8 = 4;
-const PERIPHERAL_CONTROL_ERROR_UNKNOWN_DEVICE: u8 = 2;
 const SX1262_CONTROL_SET_ENDPOINT: u8 = 1;
 const SX1262_CONTROL_SCHEDULE_RECEIVE: u8 = 2;
 const SX1262_CONTROL_DELIVER_BROKER_PACKET: u8 = 3;
@@ -4747,14 +4747,6 @@ fn peripheral_control_ack_result(
     }
 }
 
-fn peripheral_control_ack_is_unknown_device(payload: &[u8]) -> bool {
-    // contract: boards without the storage control device still answer the fence query in order with an unknown-device ACK.
-    payload.len() == 12
-        && payload[1] == PERIPHERAL_CONTROL_ACK
-        && payload[3] == 0
-        && payload[8] == PERIPHERAL_CONTROL_ERROR_UNKNOWN_DEVICE
-}
-
 fn peripheral_control_trace_summary(payload: &[u8]) -> Option<Result<String>> {
     if payload.len() < 2
         || payload[0] != PERIPHERAL_CONTROL_VERSION
@@ -5360,11 +5352,12 @@ async fn wait_for_gray4_present(
                     .is_some_and(|current| activity_matches(&expected_activity, current))
         };
         if completed && !fence_sent {
-            // contract: SIMGRAY4 follows synchronous IPC export; a later read-only query ACK fences those pixels.
+            // SIMGRAY4 follows synchronous IPC export. The reserved transport QUERY ACK
+            // fences those pixels on the same stream without requiring a storage device.
             let mut payload = vec![
                 PERIPHERAL_CONTROL_VERSION,
                 PERIPHERAL_CONTROL_QUERY,
-                PERIPHERAL_CONTROL_STORAGE_DEVICE,
+                PERIPHERAL_CONTROL_TRANSPORT_DEVICE,
                 0,
             ];
             payload.extend_from_slice(&request_id.to_le_bytes());
@@ -5387,13 +5380,11 @@ async fn wait_for_gray4_present(
                 if fence_sent {
                     if let Some(result) = peripheral_control_ack_result(
                         &payload,
-                        PERIPHERAL_CONTROL_STORAGE_DEVICE,
+                        PERIPHERAL_CONTROL_TRANSPORT_DEVICE,
                         request_id,
                     ) {
                         if let Err(error) = result {
-                            if !peripheral_control_ack_is_unknown_device(&payload) {
-                                break format!("Gray4 IPC fence rejected: {error}");
-                            }
+                            break format!("Gray4 IPC fence rejected: {error}");
                         }
                         let ctx = ctx.lock().await;
                         let matching_frame = last_fb.as_ref().is_some_and(|frame| {
@@ -10453,17 +10444,6 @@ mod tests {
                 draw_generation: 0,
             })
         );
-    }
-
-    #[test]
-    fn gray4_fence_accepts_only_the_unknown_device_rejection() {
-        let unknown = [1, 0x80, 3, 0, 4, 0, 0, 0, 2, 0, 0, 0];
-        let busy = [1, 0x80, 3, 0, 4, 0, 0, 0, 7, 0, 0, 0];
-        let accepted = [1, 0x80, 3, 1, 4, 0, 0, 0, 0, 0, 0, 0];
-        assert!(peripheral_control_ack_is_unknown_device(&unknown));
-        assert!(!peripheral_control_ack_is_unknown_device(&busy));
-        assert!(!peripheral_control_ack_is_unknown_device(&accepted));
-        assert!(!peripheral_control_ack_is_unknown_device(&unknown[..8]));
     }
 
     #[test]
