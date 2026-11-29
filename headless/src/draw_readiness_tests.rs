@@ -450,6 +450,41 @@ async fn gray4_wait_ignores_wrong_binary_acks_and_requires_the_matching_ack() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn gray4_wait_rejects_unknown_transport_device_nak() {
+    let (ctx, generation) = reader_input();
+    complete_reader(&ctx).await;
+    let (event_tx, mut event_rx) = mpsc::unbounded_channel();
+    let (writer, mut queries) = fence_transport().await;
+    let producer = tokio::spawn(async move {
+        take_query(&mut queries).await;
+        let mut nak = ack_payload();
+        nak[3] = 0;
+        nak[8] = 2;
+        event_tx
+            .send(HeadlessEvent::PeripheralControl(nak))
+            .unwrap();
+    });
+    let mut last_fb = Some(frame(generation, true, 0x55));
+    let result = wait(
+        &mut event_rx,
+        &mut last_fb,
+        &ctx,
+        &writer,
+        Duration::from_millis(100),
+    )
+    .await;
+    producer.await.unwrap();
+    let detail = result.unwrap_err().to_string();
+    assert!(detail.contains("Gray4 IPC fence rejected"), "{detail}");
+    assert!(
+        detail.contains(&format!("device 0 request {FENCE_REQUEST_ID}")),
+        "{detail}"
+    );
+    assert!(detail.contains("accepted=0 error=2"), "{detail}");
+    assert_eq!(last_fb, Some(frame(generation, true, 0x55)));
+}
+
+#[tokio::test(start_paused = true)]
 async fn gray4_wait_fails_on_rejected_or_malformed_ack_and_unavailable_writer() {
     for mode in ["rejected", "error", "malformed", "unavailable"] {
         let (ctx, generation) = reader_input();
