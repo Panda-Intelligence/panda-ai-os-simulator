@@ -37,12 +37,12 @@ export type PosDevHost = {
 };
 
 const pause = (milliseconds: number) => new Promise<void>((complete) => setTimeout(complete, milliseconds));
+let requestSequence = 0;
 
 // 请求只有在固件返回相同 requestId 的实际响应后才完成；发送成功不等于安装成功。
 export function createPosConsoleClient(host: Pick<PosDevHost, "subscribeSerialLog" | "sendSerialLine">, timeoutMs = 180000, signal?: AbortSignal) {
-  let sequence = 0;
-  return async (operation: "capabilities" | "install" | "open", argument?: string): Promise<PosConsoleResult> => {
-    const nextRequestId = () => `pos_${Date.now().toString(36)}_${(++sequence).toString(36)}`;
+  return async (operation: "capabilities" | "install" | "open", argument?: string, requestStarted?: (requestId: string) => void): Promise<PosConsoleResult> => {
+    const nextRequestId = () => `pos_${Date.now().toString(36)}_${(++requestSequence).toString(36)}`;
     let requestId = nextRequestId();
     let buffered = "";
     let latest: PosConsoleResult | undefined;
@@ -58,9 +58,18 @@ export function createPosConsoleClient(host: Pick<PosDevHost, "subscribeSerialLo
         for (let position = line.indexOf(prefix); position >= 0; position = line.indexOf(prefix, position + prefix.length)) {
           try {
             const result = JSON.parse(line.slice(position + prefix.length)) as PosConsoleResult;
-            if (result.schemaVersion !== 1 || result.requestId !== requestId || typeof result.ok !== "boolean") continue;
+            if (result.schemaVersion !== 1 || result.requestId !== requestId || typeof result.ok !== "boolean"
+              || typeof result.terminal !== "boolean" || ![operation, "status", "request"].includes(result.operation)
+              || (result.error !== undefined && typeof result.error !== "string")) continue;
+            const completed = result.operation === operation && result.state === "completed" && result.ok === true;
+            const refused = result.ok === false && (result.state === "failed"
+              || (result.operation === "capabilities" && result.state === "completed"));
+            const terminal = result.terminal === true && (completed || refused);
+            const progress = result.operation === operation && result.terminal === false && result.ok === true
+              && (result.state === "queued" || result.state === "running");
+            if (!terminal && !progress) continue;
             // 来宾启动时可能一次排出多条旧 status；已确认的实际终态不能被其覆盖。
-            if (result.operation === operation && (result.terminal || result.state === "completed" || result.state === "failed")) {
+            if ((result.operation === operation || result.operation === "request") && terminal) {
               terminalResult ??= result;
             }
             latest = result;
@@ -71,6 +80,7 @@ export function createPosConsoleClient(host: Pick<PosDevHost, "subscribeSerialLo
     });
     try {
       if (signal?.aborted) throw new Error("pos_runtime_cancelled");
+      requestStarted?.(requestId);
       const deadline = Date.now() + timeoutMs;
       let sent = false;
       let retryDelayMs = 200;
@@ -84,6 +94,7 @@ export function createPosConsoleClient(host: Pick<PosDevHost, "subscribeSerialLo
         } catch (error) {
           if (Date.now() + 1000 >= deadline) throw error;
         }
+        if (signal?.aborted) throw new Error("pos_runtime_cancelled");
         const replyDeadline = Math.min(deadline, Date.now() + 1000);
         while (generation === before && Date.now() < replyDeadline) {
           if (signal?.aborted) throw new Error("pos_runtime_cancelled");
@@ -92,7 +103,7 @@ export function createPosConsoleClient(host: Pick<PosDevHost, "subscribeSerialLo
         const result = (terminalResult ?? latest) as PosConsoleResult | undefined;
         if (!result) continue;
         if (!result.ok) {
-          if (result.operation === operation && result.terminal && result.state === "failed"
+          if (result.operation === operation && result.terminal === true && result.state === "failed"
             && (result.error === "worker_busy" || result.error === "busy")) {
             // 固件明确拒绝入队时才换请求 ID 重试；ACK 不明的已发送操作只查询原 ID。
             lastRefusal = result.error;
@@ -102,6 +113,7 @@ export function createPosConsoleClient(host: Pick<PosDevHost, "subscribeSerialLo
               await pause(Math.min(25, retryAt - Date.now()));
             }
             requestId = nextRequestId();
+            requestStarted?.(requestId);
             latest = undefined;
             terminalResult = undefined;
             sent = false;
@@ -112,7 +124,7 @@ export function createPosConsoleClient(host: Pick<PosDevHost, "subscribeSerialLo
           throw new Error(result.error ?? `pos_runtime_${operation}_failed`);
         }
         if (result.operation !== operation) continue;
-        if (result.terminal || result.state === "completed" || result.state === "failed") {
+        if (result.terminal === true) {
           if (result.state === "failed") throw new Error(result.error ?? `pos_runtime_${operation}_failed`);
           return result;
         }
@@ -135,18 +147,34 @@ export function isPosDevBuild(value: unknown): value is PosDevBuild {
 
 export type PreparedPosDevBuild = { build: PosDevBuild; bytes: Uint8Array; firmware: string; openRequestId: string };
 
+type PosRuntimeIdentity = { requestId: string; appId: string; version: string; packageDigest: string };
+
 export async function createPosRuntimeHealthMonitor(
   host: Pick<PosDevHost, "subscribeSerialLog">,
   changed: (result: PosConsoleResult) => void,
 ) {
-  let expected: { requestId: string; appId: string; version: string; packageDigest: string } | undefined;
+  let expected: PosRuntimeIdentity | undefined;
+  let observed: PosConsoleResult | undefined;
+  let watching = false;
   let buffered = "";
+  let disposed = false;
   const recent = new Map<string, PosConsoleResult>();
-  const deliver = (result: PosConsoleResult) => {
-    if (expected && result.requestId === expected.requestId && result.appId === expected.appId
-      && result.version === expected.version && result.packageDigest === expected.packageDigest) changed(result);
+  const waiting = new Set<(result?: PosConsoleResult, error?: Error) => void>();
+  const key = (value: Pick<PosConsoleResult, "requestId" | "appId" | "version" | "packageDigest">) =>
+    JSON.stringify([value.requestId, value.appId, value.version, value.packageDigest]);
+  const select = (value: PosRuntimeIdentity) => {
+    if (!expected || key(expected) !== key(value)) observed = recent.get(key(value));
+    expected = value;
   };
-  const dispose = await host.subscribeSerialLog((chunk) => {
+  const deliver = (result: PosConsoleResult) => {
+    if (expected && key(result) === key(expected)) {
+      observed = result;
+      if (watching) changed(result);
+    }
+    for (const accept of waiting) accept(result);
+  };
+  const unlisten = await host.subscribeSerialLog((chunk) => {
+    if (disposed) return;
     buffered += chunk;
     if (buffered.length > 65536) buffered = buffered.slice(-32768);
     const lines = buffered.split(/\r?\n/);
@@ -160,8 +188,16 @@ export async function createPosRuntimeHealthMonitor(
         try {
           const result = JSON.parse(line.slice(jsonStart + 1)) as PosConsoleResult;
           if (result.schemaVersion !== 1 || result.operation !== "runtime" || !requestId || result.requestId !== requestId
-            || !["running", "failed", "stopped"].includes(result.state) || typeof result.ok !== "boolean") continue;
-          recent.set(result.requestId, result);
+            || typeof result.appId !== "string" || typeof result.version !== "string" || typeof result.packageDigest !== "string"
+            || (result.error !== undefined && typeof result.error !== "string")) continue;
+          const running = result.state === "running" && result.ok === true && result.terminal === false;
+          const terminal = result.terminal === true && ((result.state === "failed" && result.ok === false)
+            || (result.state === "stopped" && result.ok === true));
+          if (!running && !terminal) continue;
+          const identity = key(result);
+          if (recent.get(identity)?.terminal === true
+            || (expected && key(expected) === identity && observed?.terminal === true)) continue;
+          recent.set(identity, result);
           if (recent.size > 16) recent.delete(recent.keys().next().value!);
           deliver(result);
         } catch { /* 残缺消息和非结构化日志不能改变 Runtime 健康状态。 */ }
@@ -169,24 +205,65 @@ export async function createPosRuntimeHealthMonitor(
     }
   });
   return {
-    watch(value: typeof expected) {
-      expected = value;
-      const previous = value ? recent.get(value.requestId) : undefined;
-      if (previous) deliver(previous);
+    observe(value: PosRuntimeIdentity) {
+      if (disposed) return;
+      select(value);
+      watching = false;
     },
-    dispose,
+    watch(value: typeof expected) {
+      if (disposed) return;
+      watching = !!value;
+      if (!value) return;
+      select(value);
+      if (observed) changed(observed);
+    },
+    waitForRunning(value: PosRuntimeIdentity, timeoutMs = 180000, signal?: AbortSignal): Promise<PosConsoleResult> {
+      select(value);
+      return new Promise((resolve, reject) => {
+        const finish = (error?: Error, result?: PosConsoleResult) => {
+          clearTimeout(timer);
+          signal?.removeEventListener("abort", cancel);
+          waiting.delete(accept);
+          if (error) reject(error);
+          else resolve(result!);
+        };
+        const cancel = () => finish(new Error("pos_runtime_cancelled"));
+        const accept = (result?: PosConsoleResult, error?: Error) => {
+          if (error) finish(error);
+          else if (result && key(result) === key(value)) {
+            if (result.state === "running") finish(undefined, result);
+            else finish(new Error(result.error || `pos_runtime_${result.state}`));
+          }
+        };
+        const timer = setTimeout(() => finish(new Error("pos_runtime_running_timeout")), timeoutMs);
+        waiting.add(accept);
+        signal?.addEventListener("abort", cancel, { once: true });
+        if (disposed || signal?.aborted) cancel();
+        else accept(observed);
+      });
+    },
+    dispose() {
+      if (disposed) return;
+      disposed = true;
+      unlisten();
+      for (const accept of waiting) accept(undefined, new Error("pos_runtime_cancelled"));
+      recent.clear();
+      expected = undefined;
+      observed = undefined;
+      buffered = "";
+    },
   };
 }
 
-export async function applyPosDevBuild(build: PosDevBuild, host: PosDevHost, request: typeof fetch = fetch, signal?: AbortSignal, previous?: PreparedPosDevBuild): Promise<PreparedPosDevBuild> {
+export async function applyPosDevBuild(build: PosDevBuild, host: PosDevHost, request: typeof fetch = fetch, signal?: AbortSignal, previous?: PreparedPosDevBuild, timeoutMs = 180000, observeRuntime?: (identity: PosRuntimeIdentity) => void): Promise<PreparedPosDevBuild> {
   const response = await request(build.packageUrl, { cache: "no-store", signal });
   if (!response.ok) throw new Error(`pos_package_http_${response.status}`);
   const bytes = new Uint8Array(await response.arrayBuffer());
-  return applyPosDevPackage(build, bytes, host, signal, previous);
+  return applyPosDevPackage(build, bytes, host, signal, previous, timeoutMs, observeRuntime);
 }
 
 // Studio 已持有签名包字节，复用相同的摘要、SD 暂存与真实固件准入链路。
-export async function applyPosDevPackage(build: PosDevBuild, bytes: Uint8Array, host: PosDevHost, signal?: AbortSignal, previous?: PreparedPosDevBuild): Promise<PreparedPosDevBuild> {
+export async function applyPosDevPackage(build: PosDevBuild, bytes: Uint8Array, host: PosDevHost, signal?: AbortSignal, previous?: PreparedPosDevBuild, timeoutMs = 180000, observeRuntime?: (identity: PosRuntimeIdentity) => void): Promise<PreparedPosDevBuild> {
   if (!bytes.byteLength || bytes.byteLength > 2 * 1024 * 1024) throw new Error("pos_package_size_invalid");
   const digest = Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256", bytes))).map((byte) => byte.toString(16).padStart(2, "0")).join("");
   if (build.packageDigest !== "sha256:" + digest) throw new Error("pos_package_digest_mismatch");
@@ -194,47 +271,60 @@ export async function applyPosDevPackage(build: PosDevBuild, bytes: Uint8Array, 
   if (!firmware) throw new Error("pos_firmware_missing");
   const prepared = { build, bytes, firmware, openRequestId: "" };
   try {
-    const opened = await activatePosDevBuild(prepared, host, signal);
+    const opened = await activatePosDevBuild(prepared, host, signal, timeoutMs, observeRuntime);
     prepared.openRequestId = opened.requestId;
     return prepared;
   } catch (error) {
     if (previous && !signal?.aborted) {
-      try { previous.openRequestId = (await activatePosDevBuild(previous, host, signal)).requestId; }
+      try { previous.openRequestId = (await activatePosDevBuild(previous, host, signal, timeoutMs, observeRuntime)).requestId; }
       catch (recoveryError) { throw new Error(`${String(error)}; previous app recovery failed: ${String(recoveryError)}`); }
     }
     throw error;
   }
 }
 
-async function activatePosDevBuild(prepared: PreparedPosDevBuild, host: PosDevHost, signal?: AbortSignal): Promise<PosConsoleResult> {
+async function activatePosDevBuild(prepared: PreparedPosDevBuild, host: PosDevHost, signal: AbortSignal | undefined, timeoutMs: number, observeRuntime?: (identity: PosRuntimeIdentity) => void): Promise<PosConsoleResult> {
   const { build, bytes, firmware } = prepared;
   const path = `/PandaDev/${build.packageDigest.slice("sha256:".length)}.pap`;
   if (signal?.aborted) throw new Error("pos_runtime_cancelled");
-  await host.stopSim();
-  if (signal?.aborted) throw new Error("pos_runtime_cancelled");
-  await host.createSdDirectory(build.board, "/PandaDev");
-  await host.writeSdFile(build.board, path, bytes);
-  if (signal?.aborted) throw new Error("pos_runtime_cancelled");
-  const started = await host.startSim(build.board, firmware, createSimulatedLocation());
-  if (started !== "started" && started !== "already_running") throw new Error(started);
-  const command = createPosConsoleClient(host, 180000, signal);
-  const capabilities = await command("capabilities");
-  if (!capabilities.capabilities?.install || !capabilities.capabilities?.open) throw new Error("pos_runtime_admission_unavailable");
-  const installed = await command("install", path);
-  if (installed.appId !== build.appId || installed.version !== build.version || installed.packageDigest !== build.packageDigest) throw new Error("pos_installed_identity_mismatch");
-  const opened = await command("open", build.appId);
-  if (opened.appId !== build.appId || opened.version !== build.version || opened.packageDigest !== build.packageDigest) throw new Error("pos_opened_identity_mismatch");
-  return opened;
+  const health = await createPosRuntimeHealthMonitor(host, () => {});
+  try {
+    await host.stopSim();
+    if (signal?.aborted) throw new Error("pos_runtime_cancelled");
+    await host.createSdDirectory(build.board, "/PandaDev");
+    if (signal?.aborted) throw new Error("pos_runtime_cancelled");
+    await host.writeSdFile(build.board, path, bytes);
+    if (signal?.aborted) throw new Error("pos_runtime_cancelled");
+    const started = await host.startSim(build.board, firmware, createSimulatedLocation());
+    if (signal?.aborted) throw new Error("pos_runtime_cancelled");
+    if (started !== "started" && started !== "already_running") throw new Error(started);
+    const command = createPosConsoleClient(host, timeoutMs, signal);
+    const capabilities = await command("capabilities");
+    if (capabilities.capabilities?.install !== true || capabilities.capabilities?.open !== true) throw new Error("pos_runtime_admission_unavailable");
+    const installed = await command("install", path);
+    if (installed.appId !== build.appId || installed.version !== build.version || installed.packageDigest !== build.packageDigest) throw new Error("pos_installed_identity_mismatch");
+    const opened = await command("open", build.appId, requestId => {
+      const identity = { requestId, appId: build.appId, version: build.version, packageDigest: build.packageDigest };
+      health.observe(identity);
+      observeRuntime?.(identity);
+    });
+    if (opened.appId !== build.appId || opened.version !== build.version || opened.packageDigest !== build.packageDigest) throw new Error("pos_opened_identity_mismatch");
+    await health.waitForRunning({ requestId: opened.requestId, appId: build.appId, version: build.version, packageDigest: build.packageDigest }, timeoutMs, signal);
+    return opened;
+  } finally {
+    health.dispose();
+  }
 }
 
 // 仅由本地 pos dev URL 启用；普通浏览器模拟器不连接开发服务器。
-export async function startPosDevBridge(host: PosDevHost = browserSimulatorRuntimeHost): Promise<(() => void) | undefined> {
+export async function startPosDevBridge(host: PosDevHost = browserSimulatorRuntimeHost, timeoutMs = 180000): Promise<(() => Promise<void>) | undefined> {
   const location = new URL(globalThis.location.href);
   if (location.searchParams.get("posDev") !== "1") return;
   if (!["127.0.0.1", "localhost", "[::1]"].includes(location.hostname)) throw new Error("pos_development_origin_required");
   let disposed = false;
   let pending: PosDevBuild | undefined;
   let active = false;
+  let activeTask: Promise<void> = Promise.resolve();
   let activeBuild: PosDevBuild | undefined;
   let appliedRevision = 0;
   let lastRunning: PreparedPosDevBuild | undefined;
@@ -249,15 +339,15 @@ export async function startPosDevBridge(host: PosDevHost = browserSimulatorRunti
       body: JSON.stringify({ revision, status, message: message.slice(0, 4096) }), signal: controller.signal,
     }).catch(() => undefined);
   };
-  const state = (build: PosDevBuild, running: boolean, error?: string) => {
-    globalThis.dispatchEvent(new CustomEvent("pos-dev-state", { detail: { board: build.board, running, error, message: running ? `pos dev: ${build.appId} (build ${build.revision})` : "pos dev: preparing app" } }));
+  const state = (build: PosDevBuild, running: boolean, error?: string, message?: string) => {
+    globalThis.dispatchEvent(new CustomEvent("pos-dev-state", { detail: { board: build.board, running, error, message: message ?? (running ? `pos dev: ${build.appId} (build ${build.revision})` : "pos dev: preparing app") } }));
   };
   const health = await createPosRuntimeHealthMonitor(host, (result) => {
     if (!lastRunning || disposed) return;
     const failed = !result.ok || result.state === "failed";
     const running = result.state === "running" && result.ok;
     const message = failed ? result.error ?? "runtime_error" : running ? `Runtime running ${result.appId}` : `Runtime stopped ${result.appId}`;
-    state(lastRunning.build, running, failed ? message : undefined);
+    state(lastRunning.build, running, failed ? message : undefined, message);
     void report(message, lastRunning.build.revision, failed ? "error" : running ? "running" : "stopped");
   });
   const watchHealth = (prepared: PreparedPosDevBuild | undefined) => health.watch(prepared ? {
@@ -275,19 +365,17 @@ export async function startPosDevBridge(host: PosDevHost = browserSimulatorRunti
         watchHealth(undefined);
         state(build, false);
         try {
-          const prepared = await applyPosDevBuild(build, host, fetch, controller.signal, lastRunning);
+          const prepared = await applyPosDevBuild(build, host, fetch, controller.signal, lastRunning, timeoutMs, health.observe);
           if (disposed) return;
           appliedRevision = build.revision;
           lastRunning = prepared;
-          state(build, true);
-          await report(`Runtime opened ${build.appId}@${build.version} (build ${build.revision})`, build.revision, "running");
           watchHealth(prepared);
         } catch (error) {
+          if (disposed) return;
           const message = error instanceof Error ? error.message : String(error);
           state(build, false, message);
           await report(message, build.revision, "error");
           if (lastRunning && !disposed && !message.includes("previous app recovery failed:")) {
-            state(lastRunning.build, true, message);
             watchHealth(lastRunning);
           }
         }
@@ -297,7 +385,7 @@ export async function startPosDevBridge(host: PosDevHost = browserSimulatorRunti
   const queue = (value: unknown) => {
     if (!isPosDevBuild(value) || value.revision <= appliedRevision) return;
     pending = value;
-    void apply();
+    if (!active && !disposed) activeTask = apply();
   };
   // UART 可能逐字符输出；批量转发日志，避免每个字符各占一个 HTTP 请求。
   const flushLog = async () => {
@@ -319,7 +407,10 @@ export async function startPosDevBridge(host: PosDevHost = browserSimulatorRunti
   });
   const unlistenError = await host.subscribeSimulatorError((message) => { void report(message, activeBuild?.revision ?? lastRunning?.build.revision, "error"); });
   const events = new EventSource("/__pos/events");
-  const dispose = () => {
+  let disposing: Promise<void> | undefined;
+  const dispose = (): Promise<void> => {
+    if (disposing) return disposing;
+    const build = activeBuild ?? lastRunning?.build;
     disposed = true;
     pending = undefined;
     if (logTimer) clearTimeout(logTimer);
@@ -329,9 +420,21 @@ export async function startPosDevBridge(host: PosDevHost = browserSimulatorRunti
     unlistenLog();
     unlistenError();
     health.dispose();
-    void host.stopSim().catch(() => undefined);
+    disposing = activeTask.catch(() => undefined).then(async () => {
+      try {
+        await host.stopSim();
+        if (build) state(build, false, undefined, `Runtime stopped ${build.appId}`);
+      }
+      catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        if (build) state(build, false, message);
+        else globalThis.dispatchEvent(new CustomEvent("pos-dev-state", { detail: { running: false, error: message } }));
+        throw error;
+      }
+    });
+    return disposing;
   };
-  events.addEventListener("shutdown", dispose);
+  events.addEventListener("shutdown", () => { void dispose().catch(error => console.error("[pos dev]", error)); });
   events.addEventListener("build", (event) => {
     try { queue(JSON.parse((event as MessageEvent<string>).data)); }
     catch { void report("pos_dev_event_invalid"); }

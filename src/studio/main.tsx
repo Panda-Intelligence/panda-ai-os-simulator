@@ -22,7 +22,7 @@ function StudioFrame() {
       if (isStudioConnectRequest(event.data)) { ready(); return; }
       if (isStudioResetRequest(event.data)) {
         setBoardId(simulatorBoardForStudio(event.data.boardId) ?? "mofei");
-        void session.stop();
+        void session.stop().catch(error => console.error("[Studio simulator]", error));
         return;
       }
       if (!isStudioRunRequest(event.data)) return;
@@ -39,7 +39,7 @@ function StudioFrame() {
     };
     window.addEventListener("message", receive);
     ready();
-    return () => { window.removeEventListener("message", receive); void session.dispose(); };
+    return () => { window.removeEventListener("message", receive); void session.dispose().catch(error => console.error("[Studio simulator]", error)); };
   }, [session]);
   return <main className="studio-frame"><PanelCanvas key={boardId} ariaLabel="Panda firmware display" hostBridge={browserSimulatorHostBridge} board={getSimulatorBoard(boardId)} displayScale={0} /></main>;
 }
