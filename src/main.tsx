@@ -10,5 +10,5 @@ ReactDOM.createRoot(document.getElementById("root") as HTMLElement).render(
 );
 
 void startPosDevBridge().then((dispose) => {
-  if (dispose) window.addEventListener("pagehide", dispose, { once: true });
+  if (dispose) window.addEventListener("pagehide", () => { void dispose().catch(error => console.error("[pos dev]", error)); }, { once: true });
 }).catch((error) => console.error("[pos dev]", error));

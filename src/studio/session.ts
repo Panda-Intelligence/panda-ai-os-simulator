@@ -6,8 +6,9 @@ export class StudioSimulatorSession {
   private tail: Promise<void> = Promise.resolve();
   private cleanup: Array<() => void> = [];
   private disposed = false;
+  private reportStop?: (message?: string) => void;
 
-  constructor(private host: PosDevHost, private changed: (runId: string, snapshot: StudioRuntimeSnapshot) => void) {}
+  constructor(private host: PosDevHost, private changed: (runId: string, snapshot: StudioRuntimeSnapshot) => void, private timeoutMs?: number) {}
 
   run(request: StudioRunRequest): Promise<void> {
     this.controller?.abort();
@@ -25,8 +26,15 @@ export class StudioSimulatorSession {
   stop(): Promise<void> {
     this.controller?.abort();
     this.tail = this.tail.catch(() => undefined).then(async () => {
+      const report = this.reportStop;
       this.release();
-      await this.host.stopSim();
+      try {
+        await this.host.stopSim();
+        report?.();
+      } catch (error) {
+        report?.(error instanceof Error ? error.message : String(error));
+        throw error;
+      }
     });
     return this.tail;
   }
@@ -45,27 +53,30 @@ export class StudioSimulatorSession {
     let failed = false;
     let diagnosticSequence = 0;
     let flushTimer: ReturnType<typeof setTimeout> | undefined;
-    const emit = () => {
-      if (!signal.aborted && !this.disposed) this.changed(request.runId, {
+    const emit = (includeCancelled = false) => {
+      if ((!signal.aborted || includeCancelled) && !this.disposed) this.changed(request.runId, {
         ...snapshot, posAppLogs: [...snapshot.posAppLogs], diagnostics: [...snapshot.diagnostics],
       });
     };
-    const flush = () => {
+    const flush = (includeCancelled = false) => {
       flushTimer = undefined;
       if (logBuffer) {
         snapshot.posAppLogs = [...snapshot.posAppLogs, logBuffer].slice(-100);
         logBuffer = "";
       }
-      emit();
+      emit(includeCancelled);
     };
-    const fail = (message: string, unavailable = false) => {
+    const fail = (message: string, unavailable = false, includeCancelled = false) => {
       failed = true;
       snapshot.status = unavailable ? "unavailable" : "failed";
       if (!snapshot.diagnostics.some(item => item.message === message)) {
         snapshot.diagnostics = [...snapshot.diagnostics, { id: `${request.runId}-${++diagnosticSequence}`, level: "error" as const, source: "runtime" as const, message: message.slice(0, 8192), timestamp: new Date().toISOString() }].slice(-100);
       }
-      flush();
-      emit();
+      flush(includeCancelled);
+    };
+    this.reportStop = message => {
+      if (message) fail(message, false, true);
+      else { snapshot.status = "stopped"; flush(true); }
     };
     emit();
     try {
@@ -91,7 +102,7 @@ export class StudioSimulatorSession {
       const prepared = await applyPosDevPackage({
         schemaVersion: 1, revision: 1, appId: request.appId, version: request.version,
         packageDigest: request.packageDigest, packageUrl: "/__pos/package/1.pap", board,
-      }, request.bytes, this.host, signal);
+      }, request.bytes, this.host, signal, undefined, this.timeoutMs, health.observe);
       health.watch({ requestId: prepared.openRequestId, appId: request.appId, version: request.version, packageDigest: request.packageDigest });
     } catch (error) {
       if (!signal.aborted) {

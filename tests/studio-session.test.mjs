@@ -20,8 +20,10 @@ const bytes = new TextEncoder().encode("signed archive boundary fixture");
 const digest = "sha256:" + createHash("sha256").update(bytes).digest("hex");
 const request = { channel: contract.STUDIO_SIMULATOR_CHANNEL, type: "run", runId: "one", boardId: "mofei-480x800", appId: "app.example.studio", version: "1.0.0", packageDigest: digest, bytes };
 
-function fixture(onCommand) {
+function fixture(onCommand, timeoutMs) {
   const listeners = new Set(), errors = new Set(), calls = [], snapshots = [];
+  let openObserved;
+  const opened = new Promise(resolve => { openObserved = resolve; });
   const emit = result => { for (const handler of listeners) handler(`POS_APP:${result.requestId}:${JSON.stringify({ schemaVersion: 1, ...result })}\n`); };
   const host = {
     async subscribeSerialLog(handler) { listeners.add(handler); return () => listeners.delete(handler); },
@@ -36,11 +38,12 @@ function fixture(onCommand) {
       const [, , requestId, operation] = line.split(":");
       onCommand?.(operation, requestId, emit);
       emit({ requestId, operation, state: "completed", terminal: true, ok: true, appId: request.appId, version: request.version, packageDigest: digest, capabilities: { install: true, open: true } });
+      if (operation === "open") openObserved(requestId);
       if (operation === "open" && !onCommand) emit({ requestId, operation: "runtime", state: "running", terminal: false, ok: true, appId: request.appId, version: request.version, packageDigest: digest });
     },
   };
-  const session = new StudioSimulatorSession(host, (runId, snapshot) => snapshots.push({ runId, ...snapshot }));
-  return { session, snapshots, calls, emit, listeners, errors };
+  const session = new StudioSimulatorSession(host, (runId, snapshot) => snapshots.push({ runId, ...snapshot }), timeoutMs);
+  return { session, snapshots, calls, emit, listeners, errors, opened, host };
 }
 
 test("Studio stages exact archive then waits for guest capabilities/install/open", async () => {
@@ -67,11 +70,11 @@ test("callback failure arriving before open resolves remains failed and retains 
 
 test("open acknowledgement alone stays preparing until the same Runtime owner reports running", async () => {
   const f = fixture(() => {});
-  await f.session.run(request);
+  const pending = f.session.run(request);
+  const requestId = await f.opened;
   assert.equal(f.snapshots.at(-1).status, "preparing");
-  const command = f.calls.filter(call => call[0] === "serial").at(-1)[1];
-  const requestId = command.split(":")[2];
-  f.emit({ requestId, operation: "runtime", state: "running", ok: true, appId: request.appId, version: request.version, packageDigest: digest });
+  f.emit({ requestId, operation: "runtime", state: "running", ok: true, terminal: false, appId: request.appId, version: request.version, packageDigest: digest });
+  await pending;
   assert.equal(f.snapshots.at(-1).status, "running");
   await f.session.dispose();
 });
@@ -81,9 +84,9 @@ test("unrelated runtime identity cannot change active package status", async () 
   await f.session.run(request);
   const command = f.calls.filter(call => call[0] === "serial").at(-1)[1];
   const requestId = command.split(":")[2];
-  f.emit({ requestId, operation: "runtime", state: "failed", ok: false, appId: request.appId, version: "2.0.0", packageDigest: digest, error: "wrong app version" });
+  f.emit({ requestId, operation: "runtime", state: "failed", ok: false, terminal: true, appId: request.appId, version: "2.0.0", packageDigest: digest, error: "wrong app version" });
   assert.equal(f.snapshots.at(-1).status, "running");
-  f.emit({ requestId, operation: "runtime", state: "stopped", ok: true, appId: request.appId, version: request.version, packageDigest: digest });
+  f.emit({ requestId, operation: "runtime", state: "stopped", ok: true, terminal: true, appId: request.appId, version: request.version, packageDigest: digest });
   assert.equal(f.snapshots.at(-1).status, "stopped");
   await f.session.dispose();
 });
@@ -133,4 +136,127 @@ test("frame input rejects non-byte or malformed package identities", () => {
   assert.equal(contract.isStudioRunRequest({ ...request, bytes: new Uint8Array(2 * 1024 * 1024) }), true);
   assert.equal(contract.isStudioRunRequest({ ...request, bytes: new Uint8Array(2 * 1024 * 1024 + 1) }), false);
   assert.equal(contract.simulatorBoardForStudio("compact-240x416"), "s37uc");
+});
+
+test("Studio reports a finite missing-Running timeout instead of preparing forever", async () => {
+  const f = fixture(() => {}, 35);
+  await f.session.run(request);
+  assert.equal(f.snapshots.at(-1).status, "failed");
+  assert.match(f.snapshots.at(-1).diagnostics.at(-1).message, /pos_runtime_running_timeout/);
+  assert.equal(f.snapshots.some(snapshot => snapshot.status === "running"), false);
+  await f.session.dispose();
+  assert.equal(f.listeners.size, 0);
+  assert.equal(f.errors.size, 0);
+});
+
+test("Studio ignores malformed Runtime states before accepting the exact Running owner", async () => {
+  const f = fixture(() => {});
+  const pending = f.session.run(request);
+  const requestId = await f.opened;
+  const event = { requestId, operation: "runtime", state: "running", ok: true, terminal: false, appId: request.appId, version: request.version, packageDigest: digest };
+  for (const invalid of [
+    { terminal: undefined }, { terminal: true }, { ok: false }, { schemaVersion: 2 },
+    { requestId: "old_owner" }, { packageDigest: "sha256:" + "0".repeat(64) },
+    { state: "failed", ok: false, terminal: false, error: "malformed_failure" },
+  ]) f.emit({ ...event, ...invalid });
+  assert.equal(f.snapshots.at(-1).status, "preparing");
+  f.emit(event);
+  await pending;
+  assert.equal(f.snapshots.at(-1).status, "running");
+  await f.session.dispose();
+});
+
+test("Studio preserves late failed and stopped states against stale Running events", async (t) => {
+  for (const state of ["failed", "stopped"]) await t.test(state, async () => {
+    const f = fixture();
+    await f.session.run(request);
+    const requestId = await f.opened;
+    const event = { requestId, operation: "runtime", appId: request.appId, version: request.version, packageDigest: digest };
+    f.emit({ ...event, state, ok: state === "stopped", terminal: true, ...(state === "failed" ? { error: "callback_failure" } : {}) });
+    assert.equal(f.snapshots.at(-1).status, state);
+    f.emit({ ...event, state: "running", ok: true, terminal: false });
+    assert.equal(f.snapshots.at(-1).status, state);
+    await f.session.dispose();
+  });
+});
+
+test("Studio replacement run rejects events from the previous exact package owner", async () => {
+  const f = fixture();
+  await f.session.run(request);
+  const previousId = await f.opened;
+  await f.session.run({ ...request, runId: "two" });
+  const currentId = f.calls.filter(call => call[0] === "serial" && call[1].includes(":open:")).at(-1)[1].split(":")[2];
+  assert.notEqual(currentId, previousId);
+  f.emit({ requestId: previousId, operation: "runtime", state: "failed", ok: false, terminal: true, appId: request.appId, version: request.version, packageDigest: digest, error: "previous_failure" });
+  assert.equal(f.snapshots.at(-1).runId, "two");
+  assert.equal(f.snapshots.at(-1).status, "running");
+  f.emit({ requestId: currentId, operation: "runtime", state: "failed", ok: false, terminal: true, appId: request.appId, version: request.version, packageDigest: digest, error: "current_failure" });
+  assert.equal(f.snapshots.at(-1).status, "failed");
+  assert.match(f.snapshots.at(-1).diagnostics.at(-1).message, /current_failure/);
+  await f.session.dispose();
+});
+
+test("Studio stop cancels the Running wait and removes all listeners before late events", async () => {
+  const f = fixture(() => {});
+  const pending = f.session.run(request);
+  const requestId = await f.opened;
+  await f.session.stop();
+  await pending;
+  const count = f.snapshots.length;
+  f.emit({ requestId, operation: "runtime", state: "running", ok: true, terminal: false, appId: request.appId, version: request.version, packageDigest: digest });
+  assert.equal(f.snapshots.length, count);
+  assert.equal(f.listeners.size, 0);
+  assert.equal(f.errors.size, 0);
+  assert.equal(f.calls.at(-1)[0], "stop");
+  await f.session.dispose();
+});
+
+test("Studio stop waits for a pending host start and prevents later serial admission", async () => {
+  const f = fixture();
+  let entered, release;
+  const starting = new Promise(resolve => { entered = resolve; });
+  const held = new Promise(resolve => { release = resolve; });
+  let running = false;
+  f.host.startSim = async () => { entered(); await held; running = true; return "started"; };
+  f.host.stopSim = async () => { f.calls.push(["stop"]); running = false; return "stopped"; };
+  const pending = f.session.run(request);
+  await starting;
+  let stopped = false;
+  const stopping = f.session.stop().then(() => { stopped = true; });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(stopped, false);
+  release();
+  await stopping;
+  await pending;
+  assert.equal(running, false);
+  assert.equal(f.calls.some(call => call[0] === "serial"), false);
+  assert.equal(f.listeners.size, 0);
+  assert.equal(f.errors.size, 0);
+  assert.equal(f.snapshots.some(snapshot => snapshot.status === "running"), false);
+  await f.session.dispose();
+});
+
+test("Studio stop preserves a durable persistence rejection and still releases listeners", async () => {
+  const f = fixture();
+  await f.session.run(request);
+  f.host.stopSim = async () => { throw new Error("browser_sd_persistence_failed"); };
+  await assert.rejects(f.session.stop(), /browser_sd_persistence_failed/);
+  assert.equal(f.listeners.size, 0);
+  assert.equal(f.errors.size, 0);
+  assert.equal(f.snapshots.some(snapshot => snapshot.status === "stopped"), false);
+  assert.equal(f.snapshots.at(-1).status, "failed");
+  assert.match(f.snapshots.at(-1).diagnostics.at(-1).message, /browser_sd_persistence_failed/);
+  f.host.stopSim = async () => "stopped";
+  await f.session.dispose();
+});
+
+test("Studio preserves actual completed capability refusal as unavailable", async () => {
+  const f = fixture((operation, requestId, emit) => {
+    if (operation === "capabilities") emit({ requestId, operation, state: "completed", ok: false, terminal: true, error: "package_v2_device_verifier_unavailable", capabilities: { install: false, open: false, transfer: false } });
+  }, 35);
+  await f.session.run(request);
+  assert.equal(f.snapshots.at(-1).status, "unavailable");
+  assert.match(f.snapshots.at(-1).diagnostics.at(-1).message, /package_v2_device_verifier_unavailable/);
+  assert.equal(f.calls.filter(call => call[0] === "serial").length, 1);
+  await f.session.dispose();
 });
