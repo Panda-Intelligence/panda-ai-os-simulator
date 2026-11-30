@@ -3513,8 +3513,8 @@ impl E2EContext {
         self.pending_input_activity_after.take()
     }
 
-    fn take_pending_input_log_boundary(&mut self) -> Option<usize> {
-        self.pending_input_log_after.take()
+    fn pending_input_log_boundary(&self) -> Option<usize> {
+        self.pending_input_log_after
     }
 
     fn parse_activity_transition(&mut self, line: &str) {
@@ -7439,8 +7439,8 @@ async fn run_e2e_case(
                     .filter(|value| !value.is_empty())
                     .ok_or_else(|| anyhow!("assert_log_contains step requires non-empty text"))?;
                 let after_log_line = if step.after_input {
-                    let mut ctx_lock = ctx.lock().await;
-                    ctx_lock.take_pending_input_log_boundary()
+                    let ctx_lock = ctx.lock().await;
+                    ctx_lock.pending_input_log_boundary()
                 } else {
                     None
                 };
@@ -11276,7 +11276,7 @@ mod tests {
             let mut ctx_lock = ctx.lock().await;
             ctx_lock.push_line("E2E:FILE_BROWSER:path=/:entries=2");
             ctx_lock.mark_input_activity_boundary();
-            ctx_lock.take_pending_input_log_boundary().unwrap()
+            ctx_lock.pending_input_log_boundary().unwrap()
         };
 
         assert!(wait_for_log_contains(
@@ -11301,6 +11301,136 @@ mod tests {
         )
         .await
         .unwrap());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn log_contains_reuses_input_boundary_for_consecutive_assertions() {
+        let ctx = std::sync::Arc::new(tokio::sync::Mutex::new(E2EContext::new()));
+        let launch_logs = [
+            "app started chunk=src/main.lua",
+            "PNDAPP: launching 'Virtual Pet'",
+        ];
+        let decode_log = "src=32x32 src_pixels=1024";
+        {
+            let mut ctx_lock = ctx.lock().await;
+            for line in launch_logs {
+                ctx_lock.push_line(line);
+            }
+            ctx_lock.mark_input_activity_boundary();
+            ctx_lock.push_line(decode_log);
+        }
+
+        for expected in [decode_log, launch_logs[0], launch_logs[1]] {
+            let after_line_count = ctx.lock().await.pending_input_log_boundary();
+            let result =
+                wait_for_log_contains(&ctx, expected, Duration::from_millis(10), after_line_count)
+                    .await;
+            if expected == decode_log {
+                assert!(result.unwrap());
+            } else {
+                let error = result.unwrap_err().to_string();
+                assert!(error.contains("after input log boundary 2"), "{error}");
+            }
+        }
+
+        {
+            let mut ctx_lock = ctx.lock().await;
+            for line in launch_logs {
+                ctx_lock.push_line(line);
+            }
+        }
+        for expected in [launch_logs[1], launch_logs[0], decode_log] {
+            let after_line_count = ctx.lock().await.pending_input_log_boundary();
+            assert!(wait_for_log_contains(
+                &ctx,
+                expected,
+                Duration::from_millis(10),
+                after_line_count,
+            )
+            .await
+            .unwrap());
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn log_contains_replaces_input_boundary_on_next_input() {
+        let ctx = std::sync::Arc::new(tokio::sync::Mutex::new(E2EContext::new()));
+        let expected = "app started chunk=src/main.lua";
+        {
+            let mut ctx_lock = ctx.lock().await;
+            ctx_lock.mark_input_activity_boundary();
+            ctx_lock.push_line(expected);
+        }
+        let after_line_count = ctx.lock().await.pending_input_log_boundary();
+        assert!(
+            wait_for_log_contains(&ctx, expected, Duration::from_millis(10), after_line_count,)
+                .await
+                .unwrap()
+        );
+
+        ctx.lock().await.mark_input_activity_boundary();
+        let after_line_count = ctx.lock().await.pending_input_log_boundary();
+        let error =
+            wait_for_log_contains(&ctx, expected, Duration::from_millis(10), after_line_count)
+                .await
+                .unwrap_err()
+                .to_string();
+        assert!(error.contains("after input log boundary 1"), "{error}");
+
+        ctx.lock().await.push_line(expected);
+        let after_line_count = ctx.lock().await.pending_input_log_boundary();
+        assert!(
+            wait_for_log_contains(&ctx, expected, Duration::from_millis(10), after_line_count,)
+                .await
+                .unwrap()
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn log_contains_unscoped_assertions_preserve_input_boundary() {
+        let ctx = std::sync::Arc::new(tokio::sync::Mutex::new(E2EContext::new()));
+        let expected = "app started chunk=src/main.lua";
+        ctx.lock().await.push_line(expected);
+        let after_line_count = ctx.lock().await.pending_input_log_boundary();
+        assert!(
+            wait_for_log_contains(&ctx, expected, Duration::from_millis(10), after_line_count,)
+                .await
+                .unwrap()
+        );
+
+        ctx.lock().await.mark_input_activity_boundary();
+        assert!(
+            wait_for_log_contains(&ctx, expected, Duration::from_millis(10), None)
+                .await
+                .unwrap()
+        );
+        let after_line_count = ctx.lock().await.pending_input_log_boundary();
+        assert!(
+            wait_for_log_contains(&ctx, expected, Duration::from_millis(10), after_line_count,)
+                .await
+                .is_err()
+        );
+        let error = wait_for_log_contains(&ctx, "missing log", Duration::from_millis(10), None)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert_eq!(
+            error,
+            "timed out waiting for log line containing 'missing log'"
+        );
+    }
+
+    #[test]
+    fn log_contains_boundary_is_independent_of_activity_consumption() {
+        let mut ctx = E2EContext::new();
+        ctx.push_line("app started chunk=src/main.lua");
+        ctx.record_activity_event("LuaApp");
+        ctx.mark_input_activity_boundary();
+
+        assert_eq!(ctx.pending_input_log_boundary(), Some(1));
+        assert_eq!(ctx.take_pending_input_activity_boundary(), Some(1));
+        assert_eq!(ctx.take_pending_input_activity_boundary(), None);
+        assert_eq!(ctx.pending_input_log_boundary(), Some(1));
     }
 
     #[tokio::test]
