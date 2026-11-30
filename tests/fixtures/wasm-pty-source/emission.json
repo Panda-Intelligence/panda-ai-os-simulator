@@ -1,14 +1,14 @@
 {
-  "generatedAt": "2026-11-30T04:15:24.531Z",
+  "generatedAt": "2026-11-30T06:16:38.306Z",
   "toolchainImageId": "sha256:203f421e68b8180a3986da47bd665af89a20acaca3478f7da280bfb2c56e90c4",
   "emscriptenVersion": "3.1.50",
   "xtermPtyVersion": "0.10.1",
-  "sourcePatchSha256": "19019223ea5396d0b4d82c668d8ccf46ae32098e068c897b90a628b80d26b6d2",
+  "sourcePatchSha256": "9141f4b7363ddd82e6d3aeab07eb72cc2a92010aca3f405980594874732d1f76",
   "emissions": [
     {
       "mode": "red",
-      "jsSha256": "348ec9ccd3f1ede9949643756024475eac9ceb01defed62921ae6366ac8cab96",
-      "cSha256": "3e5e7172a892d025b3c76df0a0f68ab0c0249de3ced4f26ebe12e0b35ea08162",
+      "jsSha256": "fc7562d525b8d9f6badbe524a521b6038581b55572a1d2f84f906fee0502c8f4",
+      "cSha256": "098a3dfd171761d11400c0fd2dfe43d7679db6b9a9cfab602dc6284236109fd0",
       "compilerExit": 0,
       "libraryInputs": "pristine pinned source",
       "flags": [
@@ -26,8 +26,8 @@
     },
     {
       "mode": "green",
-      "jsSha256": "a85f352561e95a7f1e35509b596b2de72b963dbc1cd74c8bf58afe55c4945f90",
-      "cSha256": "3e5e7172a892d025b3c76df0a0f68ab0c0249de3ced4f26ebe12e0b35ea08162",
+      "jsSha256": "a8d8c0790318a9dcbe3801120bd8be962911c05b155ba5c1b84b65638f934ce4",
+      "cSha256": "098a3dfd171761d11400c0fd2dfe43d7679db6b9a9cfab602dc6284236109fd0",
       "compilerExit": 0,
       "libraryInputs": "canonical source patch applied before emcc",
       "flags": [
@@ -49,20 +49,23 @@
       "key": "pty",
       "staged": "xterm-pty/emscripten-pty.js",
       "beforeSha256": "5c06b753f211e784e4ec64069a7113040eaa02a28d171d7ee249641f28f8fe20",
-      "afterSha256": "7902c802ccbe216e8a5e94c65d07b442945436700474a60ec24625dbb4390277",
+      "afterSha256": "c2c874d20a120cb57644b4c96475808725702dcfc1f78c4e3ba693290792b965",
       "previousPatchedSha256": [
         "c55d62e47a6311146797841f0107b678adba512bdd1e361019d51c2d53f44c21",
         "9148e542536a8ef5fbee5543a58ef50aed863e3d9add62d4d1b32b3cb0d5004b",
-        "be77dd6157d83ba7cc937606b8f61c7581c60f5d02684aa1f86b1efb65cf0d9e"
+        "be77dd6157d83ba7cc937606b8f61c7581c60f5d02684aa1f86b1efb65cf0d9e",
+        "7902c802ccbe216e8a5e94c65d07b442945436700474a60ec24625dbb4390277",
+        "d27c2053e6894eff0d2148c73604ffda3e3d6ab5fc0db66aab4ce9382fb41528"
       ]
     },
     {
       "key": "syscall",
       "staged": "emscripten/library_syscall.js",
       "beforeSha256": "ea8e572e9b383f876335b2df37a1d83bf0d1053156b912a6231e3f3f6e9a5752",
-      "afterSha256": "8bd2ffad5577a029aaf3d80cc51a5cc0fbd68020ce6555ff0d23ecdc583eacd8",
+      "afterSha256": "45a6825888a26466afbf01e7fa46ab7935d8f0f4d64c1689a6195c1fa17b7bde",
       "previousPatchedSha256": [
-        "a9f0cee09b13c7d0d7174b661da4bdb93bb042b366600c13edea38b2184089d9"
+        "a9f0cee09b13c7d0d7174b661da4bdb93bb042b366600c13edea38b2184089d9",
+        "8bd2ffad5577a029aaf3d80cc51a5cc0fbd68020ce6555ff0d23ecdc583eacd8"
       ]
     }
   ]

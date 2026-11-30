@@ -23,6 +23,11 @@ for (const mode of ["red", "green"]) {
   function visit(node) {
     if (ts.isFunctionDeclaration(node) && node.name) nodes.set(node.name.text, node.getText(file));
     if (ts.isVariableDeclaration(node) && node.initializer) nodes.set(node.name.getText(file), node.initializer.getText(file));
+    if (ts.isVariableDeclaration(node) && node.name.getText(file) === "FS" && ts.isObjectLiteralExpression(node.initializer)) {
+      for (const member of node.initializer.properties) {
+        if (ts.isMethodDeclaration(member)) nodes.set(`FS_${member.name.getText(file)}`, `function${member.getText(file).slice(member.name.getText(file).length)}`);
+      }
+    }
     ts.forEachChild(node, visit);
   }
   visit(file);functions.set(mode, nodes);
@@ -35,7 +40,8 @@ assert.equal(workerFunctions.length, 2);
 function runtime(mode = "green") {
   const heap = new SharedArrayBuffer(1024), timers = [], calls = [], nodes = functions.get(mode);
   const state = { HEAP32: new Int32Array(heap), HEAPU32: new Uint32Array(heap), HEAP16: new Int16Array(heap), HEAPU8: new Uint8Array(heap),
-    Uint8Array, TextDecoder, performance, ENVIRONMENT_IS_PTHREAD: false, SYSCALLS: { DEFAULT_POLLMASK: 5 }, log() {},
+    HEAP8: new Int8Array(heap), Uint8Array, TextDecoder, performance, ENVIRONMENT_IS_PTHREAD: false,
+    PThread: { currentProxiedOperationCallerThread: 0 }, SYSCALLS: { DEFAULT_POLLMASK: 5 }, log() {}, assert: assert.ok,
     setTimeout: (...args) => { timers.push(args[1]);return setTimeout(...args); }, clearTimeout,
     FS: { ErrnoError: class extends Error { constructor(errno) { super();this.name = "ErrnoError";this.errno = errno; } } } };
   vm.createContext(state);vm.runInContext(workerFunctions.join("\n") + "\nglobalThis.PTY=createBrowserQemuPty();", state);
@@ -49,7 +55,11 @@ function runtime(mode = "green") {
   }
   if (nodes.has("PTY_selectTimeout")) vm.runInContext(`globalThis.PTY_selectTimeout=${nodes.get("PTY_selectTimeout")};`, state);
   if (nodes.has("PTY_clearSelectFds")) vm.runInContext(`globalThis.PTY_clearSelectFds=${nodes.get("PTY_clearSelectFds")};`, state);
-  for (const name of ["xterm_pty_old_poll", "xterm_pty_old_newselect"]) vm.runInContext(nodes.get(name), state);
+  for (const name of ["PIPEFS", "doWritev", "_fd_write", "PTY_pollWake", "PTY_finishPoll"]) {
+    if (nodes.has(name)) vm.runInContext(`globalThis.${name}=${nodes.get(name)};`, state);
+  }
+  if (nodes.has("xterm_pty_old_fd_write")) vm.runInContext(nodes.get("xterm_pty_old_fd_write"), state);
+  for (const name of ["xterm_pty_old_poll", "xterm_pty_old_newselect"]) vm.runInContext(`globalThis.${name}=${nodes.get(name)};`, state);
   state.PTY_handleSleep = callback => { let value;callback(result => { value = result; });return value; };
   state.PTY_waitForReadable = state.PTY_waitForReadableWithCallback;
   const stream = { tty: {}, flags: 0, stream_ops: state.TTY.stream_ops };
@@ -69,6 +79,213 @@ function runtime(mode = "green") {
       return state.xterm_pty_old_newselect(Math.max(...fds) + 1, kind === "read" ? ptr : 0, kind === "write" ? ptr : 0, kind === "except" ? ptr : 0, timeout === null ? 0 : 64);
     },
     wait(timeout) { return new Promise(resolve => state.PTY_waitForReadableWithCallback(resolve, timeout)); }, push(bytes) { state.PTY.pushInput(bytes); } };
+}
+
+function pipeRuntime() {
+  const r = runtime(), streams = new Map(), original = r.state.FS.getStream, nodes = functions.get("green");
+  r.state.FS.getStream = fd => streams.get(fd) ?? original(fd);
+  r.state.FS.createNode = (_parent, name, mode) => ({ name, mode });
+  r.state.FS.createStream = stream => {
+    const fd = 7 + streams.size;
+    const value = { ...stream, fd, position: 0 };streams.set(fd, value);return value;
+  };
+  for (const name of ["write", "isClosed", "isDir"]) {
+    vm.runInContext(`FS.${name}=${nodes.get(`FS_${name}`)};`, r.state);
+  }
+  const pipe = r.state.PIPEFS.createPipe();
+  return { ...r, pipe, streams,
+    write(fd = pipe.writable_fd, bytes = [66]) {
+      r.state.HEAPU8.set(bytes, 160);r.state.HEAPU32[32] = 160;r.state.HEAPU32[33] = bytes.length;
+      r.state.HEAPU32[36] = 12345;
+      return { errno: r.state._fd_write(fd, 128, 1, 144), count: r.state.HEAPU32[36] };
+    },
+  };
+}
+
+async function flushJobs() {
+  for (let i = 0; i < 12; i++) await Promise.resolve();
+}
+
+for (const wrapper of ["poll", "select"]) {
+  test(`emitted ${wrapper} wakes from real PIPEFS fd_write before any fallback timer`, async () => {
+    const r = pipeRuntime(), clock = controlledClock(r);let completed = false;
+    r.state.PTY_handleSleep = start => new Promise(resolve => start(resolve));
+    if (wrapper === "poll") r.poll(-1, [r.pipe.readable_fd]);else r.select(null, [r.pipe.readable_fd]);
+    const pending = Promise.resolve(wrapper === "poll" ? r.state.___syscall_poll(0, 1, -1)
+      : r.state.___syscall__newselect(8, 16, 0, 0, 0)).then(value => { completed = true;return value; });
+    try {
+      assert.equal(completed, false);assert.equal(clock.pending, 1);
+      assert.deepEqual(r.write(), { errno: 0, count: 1 });await flushJobs();
+      assert.equal(completed, true, "Successful PIPEFS writes must wake poll/select without advancing the fallback timer");
+      assert.equal(await pending, 1);assert.equal(clock.now, 0);assert.equal(clock.pending, 0);assert.equal(r.subscriptionCount(), 0);
+    } finally {
+      await clock.advance(10);await pending;
+    }
+  });
+
+  test(`emitted ${wrapper} latches a pipe write between its scan and wait registration`, async () => {
+    const r = pipeRuntime(), clock = controlledClock(r), wait = r.state.PTY_waitForReadable;
+    r.state.PTY_handleSleep = start => new Promise(resolve => start(resolve));
+    if (wrapper === "poll") r.poll(-1, [7]);else r.select(null, [7]);
+    let writes = 0;
+    r.state.PTY_waitForReadable = (...args) => { writes++;assert.deepEqual(r.write(), { errno: 0, count: 1 });return wait(...args); };
+    assert.equal(await (wrapper === "poll" ? r.state.___syscall_poll(0, 1, -1)
+      : r.state.___syscall__newselect(8, 16, 0, 0, 0)), 1);
+    assert.equal(writes, 1);assert.equal(clock.now, 0);assert.equal(clock.pending, 0);assert.equal(r.subscriptionCount(), 0);
+    assert.deepEqual(Object.keys(r.state.PTY_pollWake.pending), []);
+  });
+
+  for (const outcome of ["timeout", "signal"]) {
+    test(`emitted ${wrapper} cleans pipe registrations after ${outcome}`, async () => {
+      const r = pipeRuntime(), clock = controlledClock(r);r.push([65]);
+      r.state.PTY_handleSleep = start => new Promise(resolve => start(resolve));
+      if (wrapper === "poll") r.poll(4, [7]);else r.select(4, [7]);
+      const pending = wrapper === "poll" ? r.state.___syscall_poll(0, 1, 4)
+        : r.state.___syscall__newselect(8, 16, 0, 0, 64);
+      assert.deepEqual(Object.keys(r.state.PTY_pollWake.pending), ["0"]);
+      if (outcome === "signal") r.state.PTY.signal("SIGINT");else await clock.advance(4);
+      assert.equal(await pending, outcome === "signal" ? -27 : 0);
+      assert.deepEqual(Object.keys(r.state.PTY_pollWake.pending), []);assert.equal(clock.pending, 0);assert.equal(r.subscriptionCount(), 0);
+      assert.deepEqual(r.write(), { errno: 0, count: 1 });await flushJobs();
+      assert.deepEqual(Object.keys(r.state.PTY_pollWake.pending), []);assert.deepEqual(Array.from(r.state.PTY.read(4)), [65]);
+    });
+  }
+}
+
+test("real fd_write preserves errors/counts and ignores unrelated, zero and nonpipe writes", async () => {
+  const r = pipeRuntime(), clock = controlledClock(r), other = r.state.PIPEFS.createPipe();r.push([65]);
+  const regular = r.state.FS.createStream({ node: { mode: 32768 }, flags: 1, stream_ops: { write: (_s, _b, _o, length) => length } });
+  r.state.PTY_handleSleep = start => new Promise(resolve => start(resolve));r.poll(-1, [7]);
+  let completed = false;
+  const pending = r.state.___syscall_poll(0, 1, -1).then(value => { completed = true;return value; });
+  const scan = r.state.PTY_pollWake.pending[0];
+  for (const [fd, bytes, expected] of [[other.writable_fd, [9], { errno: 0, count: 1 }],
+    [8, [], { errno: 0, count: 0 }], [99, [9], { errno: 8, count: 12345 }],
+    [7, [9], { errno: 8, count: 12345 }], [regular.fd, [9, 10], { errno: 0, count: 2 }]]) {
+    assert.deepEqual(r.write(fd, bytes), expected);await flushJobs();
+    assert.equal(completed, false);assert.equal(scan.ready, false);assert.equal(r.state.PTY_pollWake.pending[0], scan);
+    assert.equal(clock.pending, 1);assert.equal(r.subscriptionCount(), 2);
+  }
+  const write = r.state.FS.write, fatal = new Error("write failure");r.state.FS.write = () => { throw fatal; };
+  assert.throws(() => r.write(), error => error === fatal);r.state.FS.write = write;
+  assert.equal(completed, false);assert.equal(scan.ready, false);
+  assert.deepEqual(r.write(8, [1, 2, 3]), { errno: 0, count: 3 });assert.equal(await pending, 1);
+  assert.equal(clock.now, 0);assert.equal(clock.pending, 0);assert.deepEqual(Array.from(r.state.PTY.read(4)), [65]);
+});
+
+test("root and distinct proxied callers wake together only for their watched pipe", async () => {
+  const r = pipeRuntime(), clock = controlledClock(r), other = r.state.PIPEFS.createPipe();
+  for (const [caller, fd, index] of [[0, 7, 80], [11, 7, 81], [22, 7, 82], [33, other.readable_fd, 83]]) {
+    r.state.PThread.currentProxiedOperationCallerThread = caller;
+    assert.equal(r.poll(4, [fd]), -1006);r.state.HEAP32[index] = -1;
+    r.state.PTY_waitForReadableWithAtomicImpl(index, 4, false);
+  }
+  r.state.PThread.currentProxiedOperationCallerThread = 0;
+  assert.deepEqual(Object.keys(r.state.PTY_pollWake.pending), ["0", "11", "22", "33"]);
+  r.write();await flushJobs();
+  for (const index of [80, 81, 82]) assert.equal(r.state.HEAP32[index], 0);
+  assert.equal(r.state.HEAP32[83], -1);assert.deepEqual(Object.keys(r.state.PTY_pollWake.pending), ["33"]);
+  assert.equal(clock.now, 0);assert.equal(clock.pending, 1);assert.equal(r.subscriptionCount(), 2);
+  await clock.advance(4);assert.equal(r.state.HEAP32[83], 2);
+  assert.deepEqual(Object.keys(r.state.PTY_pollWake.pending), []);assert.equal(clock.pending, 0);assert.equal(r.subscriptionCount(), 0);
+  assert.equal(r.select(4, [6]), -8);assert.deepEqual(Object.keys(r.state.PTY_pollWake.pending), []);
+});
+
+for (const wrapper of ["poll", "select"]) {
+  for (const thrown of [null, undefined]) {
+    test(`emitted ${wrapper} cleans a nullish ${String(thrown)} stream failure before SDK fatal handling`, () => {
+      const r = runtime(), clock = controlledClock(r), original = r.state.FS.getStream, scan = r.state.PTY_pollWake.scan;
+      let caught = false, observed;
+      r.state.PThread.currentProxiedOperationCallerThread = 77;
+      r.state.FS.getStream = fd => fd === 7 ? { stream_ops: { poll: () => {
+        assert.deepEqual(Object.keys(r.state.PTY_pollWake.pending), ["77"]);throw thrown;
+      } } } : original(fd);
+      r.state.PTY_pollWake.scan = impl => {
+        try { return scan(impl); }
+        catch (error) { caught = true;observed = error;throw error; }
+      };
+      assert.throws(() => wrapper === "poll" ? r.poll(5, [7]) : r.select(5, [7]), error => error.name === "TypeError");
+      assert.deepEqual(Object.keys(r.state.PTY_pollWake.pending), []);
+      assert.equal(caught, true);assert.equal(observed, thrown);
+      assert.equal(clock.pending, 0);assert.equal(r.subscriptionCount(), 0);
+    });
+  }
+}
+
+for (const wrapper of ["poll", "select"]) {
+  for (const boundary of ["before", "after"]) {
+    test(`real pthread ${wrapper} wakes on emitted fd_write ${boundary} atomic registration without timer progress`, async () => {
+      const root = pipeRuntime(), clock = controlledClock(root), nodes = functions.get("green"), children = [], routes = [];
+      root.push([65]);
+      const names = ["PTY_atomicIndex", "PTY_waitForReadableWithAtomic", "PTY_waitForReadableWithAtomicImpl", "PTY_handleSleepWithAtomic", "PTY_wrapPoll",
+        "PTY_finishPoll", "PTY_selectTimeout", "PTY_clearSelectFds", "___syscall_poll", "___syscall__newselect",
+        "xterm_pty_old_poll", "xterm_pty_old_newselect", "_fd_write"];
+      const code = names.map(name => `globalThis.${name}=${nodes.get(name)};`).join("\n");
+      const table = nodes.get("proxiedFunctionTable").slice(1, -1).split(",").map(name => name.trim());
+      let writer;
+      function start(operation, caller) {
+        const control = new Int32Array(new SharedArrayBuffer(8));
+        const child = new Worker(`
+          const {parentPort,workerData}=require('node:worker_threads'),vm=require('node:vm');
+          const control=new Int32Array(workerData.control),heap=workerData.heap;
+          const state={HEAP32:new Int32Array(heap),HEAPU32:new Uint32Array(heap),performance:{now:()=>0},
+            ENVIRONMENT_IS_PTHREAD:true,_malloc:()=>256};
+          state.proxyToMainThread=(index,sync,...args)=>{
+            if(sync)Atomics.store(control,0,-1);
+            parentPort.postMessage({type:'proxy',index,sync,args});
+            if(sync){Atomics.wait(control,0,-1);return Atomics.load(control,1);}
+          };
+          vm.createContext(state);vm.runInContext(workerData.code,state);
+          state.PTY_handleSleep=state.PTY_handleSleepWithAtomic;
+          state.PTY_waitForReadable=state.PTY_waitForReadableWithAtomic;
+          let result;
+          if(workerData.operation==='write')result=state._fd_write(8,128,1,144);
+          else if(workerData.wrapper==='poll'){
+            state.HEAP32[0]=7;new Int16Array(heap)[2]=1;result=state.___syscall_poll(0,1,-1);
+          }else{state.HEAP32[4]=1<<7;result=state.___syscall__newselect(8,16,0,0,0);}
+          parentPort.postMessage({type:'result',result});parentPort.close();
+        `, { eval: true, workerData: { code, heap: root.state.HEAP32.buffer, control: control.buffer, wrapper, operation } });
+        children.push(child);
+        return new Promise((resolve, reject) => {
+          const watchdog = setTimeout(() => reject(new Error("pipe_atomic_proxy_test_timeout")), 1500);
+          child.on("error", error => { clearTimeout(watchdog);reject(error); });
+          child.on("message", message => {
+            if (message.type === "result") { clearTimeout(watchdog);resolve(message.result);return; }
+            try {
+              const name = table[message.index];routes.push([caller, name, message.sync]);
+              assert.equal(typeof root.state[name], "function", name);
+              root.state.PThread.currentProxiedOperationCallerThread = caller;
+              let result;
+              try { result = root.state[name](...message.args); }
+              finally { root.state.PThread.currentProxiedOperationCallerThread = 0; }
+              if (caller === 77 && name === `xterm_pty_old_${wrapper === "poll" ? "poll" : "newselect"}` && result === -1006 && boundary === "before") {
+                assert.deepEqual(root.write(), { errno: 0, count: 1 });
+              }
+              if (caller === 77 && name === "PTY_waitForReadableWithAtomicImpl") {
+                assert.equal(message.sync, 0);assert.equal(message.args[2], false);
+                if (boundary === "after") {
+                  assert.equal(root.state.HEAP32[message.args[0]], -1);assert.equal(root.subscriptionCount(), 2);
+                  root.state.HEAPU8[160] = 66;root.state.HEAPU32[32] = 160;root.state.HEAPU32[33] = 1;
+                  writer = start("write", 99);
+                }
+              }
+              if (message.sync) { Atomics.store(control, 1, result);Atomics.store(control, 0, 0);Atomics.notify(control, 0); }
+            } catch (error) { clearTimeout(watchdog);reject(error); }
+          });
+        });
+      }
+      try {
+        assert.equal(await start("wait", 77), 1);
+        if (writer) { assert.equal(await writer, 0);assert.equal(root.state.HEAPU32[36], 1); }
+        assert.ok(routes.some(([caller, name, sync]) => caller === 77 && name === "PTY_waitForReadableWithAtomicImpl" && sync === 0));
+        if (boundary === "after") assert.ok(routes.some(([caller, name, sync]) => caller === 99 && name === "_fd_write" && sync === 1));
+        assert.equal(clock.now, 0);assert.equal(clock.pending, 0);assert.equal(root.subscriptionCount(), 0);
+        assert.deepEqual(Object.keys(root.state.PTY_pollWake.pending), []);assert.deepEqual(Array.from(root.state.PTY.read(4)), [65]);
+      } finally {
+        root.state.PTY.signal("SIGINT");await flushJobs();await Promise.all(children.map(child => child.terminate()));
+      }
+    });
+  }
 }
 
 function controlledClock(r) {
@@ -157,15 +374,15 @@ for (const wrapper of ["poll", "select"]) {
   test(`complete emitted ${wrapper} rescans late readiness after a real cross-thread atomic wait ${queuedRootInput ? "with" : "without"} unrelated queued UART`, async () => {
     const root = runtime(), ready = new Int32Array(new SharedArrayBuffer(4)), nodes = functions.get("green");
     if (queuedRootInput) root.push([65]);
-    const names = ["TTY", "PTY_pollTimeout", "PTY_askToWaitAgain", "PTY_waitForReadableWithAtomic", "PTY_handleSleepWithAtomic", "PTY_atomicIndex", "PTY_wrapPoll", "PTY_selectTimeout", "PTY_clearSelectFds", "___syscall_poll", "___syscall__newselect"];
+    const names = ["TTY", "PTY_pollTimeout", "PTY_askToWaitAgain", "PTY_waitForReadableWithAtomic", "PTY_handleSleepWithAtomic", "PTY_atomicIndex", "PTY_wrapPoll", "PTY_selectTimeout", "PTY_clearSelectFds", "PTY_pollWake", "PTY_finishPoll", "___syscall_poll", "___syscall__newselect"];
     const code = names.map(name => `globalThis.${name}=${nodes.get(name)};`).join("\n")
-      + "\n" + ["xterm_pty_old_poll", "xterm_pty_old_newselect"].map(name => nodes.get(name)).join("\n");
+      + "\n" + ["xterm_pty_old_poll", "xterm_pty_old_newselect"].map(name => `globalThis.${name}=${nodes.get(name)};`).join("\n");
     const child = new Worker(`
       const { parentPort, workerData } = require('node:worker_threads');
       const vm = require('node:vm');
       const heap = workerData.heap, ready = new Int32Array(workerData.ready);
       const state = { HEAP32: new Int32Array(heap), HEAPU32: new Uint32Array(heap), HEAP16: new Int16Array(heap),
-        performance, ENVIRONMENT_IS_PTHREAD: false, PTY: { readable: false }, SYSCALLS: { DEFAULT_POLLMASK: 5 },
+        performance, ENVIRONMENT_IS_PTHREAD: false, PThread: { currentProxiedOperationCallerThread: 0 }, PTY: { readable: false }, SYSCALLS: { DEFAULT_POLLMASK: 5 },
         FS: { ErrnoError: class extends Error { constructor(errno) { super();this.name='ErrnoError';this.errno=errno; } } }, _malloc: () => 256 };
       vm.createContext(state);vm.runInContext(workerData.code,state);
       const tty = { tty: {}, stream_ops: state.TTY.stream_ops };
@@ -344,6 +561,7 @@ test("wait proxy carries each caller timeout instead of the shared root timeout"
 test("generated PTY validation is read-only and rejects old emissions", () => {
   assert.throws(() => assertWasmPtySource(sources.get("red")), /pty_source_poll_scan/);
   assert.equal(assertWasmPtySource(sources.get("green")), sources.get("green"));
+  assert.throws(() => assertWasmPtySource(sources.get("green").replace("PTY_pollWake.written(stream.node.pipe)", "0")), /pty_source_pipe_write/);
 });
 
 for (const wrapper of ["poll", "select"]) {

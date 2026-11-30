@@ -459,6 +459,7 @@ TTY.init();
             _raise(signalCode);
         });
     
+PIPEFS.root = FS.mount(PIPEFS, {}, null);
   callRuntimeCallbacks(__ATINIT__);
 }
 
@@ -3842,14 +3843,44 @@ function createWasm() {
     };
 
   
+  var PTY_pollWake = {
+  pending:{
+  },
+  caller:() => {
+              return PThread.currentProxiedOperationCallerThread || 0;
+          },
+  scan:(impl) => {
+              const caller = PTY_pollWake.caller();
+              const scan = { pipes: new Set(), ready: false };
+              PTY_pollWake.pending[caller] = scan;
+              try {
+                  const result = impl(scan);
+                  delete PTY_pollWake.pending[caller];
+                  return result;
+              } catch (error) {
+                  if (error == null || error.errno !== 1006) delete PTY_pollWake.pending[caller];
+                  throw error;
+              }
+          },
+  written:(pipe) => {
+              for (const scan of Object.values(PTY_pollWake.pending)) {
+                  if (scan.pipes.has(pipe)) {
+                      scan.ready = true;
+                      if (scan.notify) scan.notify();
+                  }
+              }
+          },
+  };
   
   
-  function xterm_pty_old_newselect(nfds, readfds, writefds, exceptfds, timeout) {
+  var xterm_pty_old_newselect = 
+  function(nfds, readfds, writefds, exceptfds, timeout) {
   if (ENVIRONMENT_IS_PTHREAD)
     return proxyToMainThread(3, 1, nfds, readfds, writefds, exceptfds, timeout);
   
   try {
   
+      return PTY_pollWake.scan((scan) => {
       // readfds are supported,
       // writefds checks socket open status
       // exceptfds are supported, although on web, such exceptional conditions never arise in web sockets
@@ -3897,6 +3928,8 @@ function createWasm() {
   
           var stream = SYSCALLS.getStreamFromFD(fd);
   
+          if (check(fd, srcReadLow, srcReadHigh, mask) && stream.node && stream.node.pipe) scan.pipes.add(stream.node.pipe);
+  
           var flags = SYSCALLS.DEFAULT_POLLMASK;
   
           if (stream.stream_ops.poll) {
@@ -3941,25 +3974,37 @@ function createWasm() {
   
         return total;
       }
+      });
     } catch (e) {
     if (typeof FS == 'undefined' || !(e.name === 'ErrnoError')) throw e;
     return -e.errno;
   }
   
   }
+  ;
   
   
   
   var PTY_waitForReadableWithCallback = (callback, timeout, allowQueuedInput) => {
           if (allowQueuedInput === undefined) allowQueuedInput = true;
           if (timeout === undefined) timeout = PTY_pollTimeout;
-          // 已排队的数据必须先于订阅生效，不能等待下一批输入。
+          const caller = PTY_pollWake.caller();
+          const scan = !allowQueuedInput && PTY_pollWake.pending[caller];
+          const finish = (type) => {
+              if (scan && PTY_pollWake.pending[caller] === scan) delete PTY_pollWake.pending[caller];
+              callback(type);
+          };
+          if (scan && scan.ready) return finish(0);
           if (allowQueuedInput && PTY.readable) return callback(0 /* ready */);
           if (timeout === 0) {
-              return callback(allowQueuedInput && PTY.readable ? 0 /* ready */ : 2 /* timeout */);
+              return finish(allowQueuedInput && PTY.readable ? 0 /* ready */ : 2 /* timeout */);
           }
           let handlerReadable, handlerSignal, timeoutId;
           new Promise((resolve) => {
+              if (scan) {
+                  scan.notify = () => resolve(0);
+                  if (scan.ready) resolve(0);
+              }
               handlerReadable = PTY.onReadable(() => resolve(0 /* ready */));
   
               // We need to stop select(2) when a signal is caught.
@@ -3980,7 +4025,7 @@ function createWasm() {
               handlerSignal.dispose();
               // note: it's fine to call even with undefined timeoutId
               clearTimeout(timeoutId);
-              callback(type);
+              finish(type);
           });
       };
   
@@ -4017,6 +4062,15 @@ function createWasm() {
           return result;
       };
   var PTY_handleSleep = PTY_handleSleepWithAtomic;
+  
+  
+  
+  function PTY_finishPoll() {
+  if (ENVIRONMENT_IS_PTHREAD)
+    return proxyToMainThread(5, 1);
+   delete PTY_pollWake.pending[PTY_pollWake.caller()]; 
+  }
+  
   var PTY_wrapPoll = (impl, timeout, onTimeout) => PTY_handleSleep((wakeUp) => {
           const deadline = timeout < 0 ? Infinity : performance.now() + timeout;
           const resume = (interrupted) => {
@@ -4026,11 +4080,10 @@ function createWasm() {
                   if (result !== -1006) return wakeUp(result);
                   const remaining = deadline - performance.now();
                   if (remaining <= 0) {
+                      PTY_finishPoll();
                       if (onTimeout) onTimeout();
                       return wakeUp(0);
                   }
-                  // 非 TTY 就绪不会通知 PTY；为每次宿主等待设置有界切片，
-                  // 包括 pthread Atomics.wait，同时保持调用方的绝对截止时间。
                   let synchronous = true, resolved = false, waitResult;
                   PTY_waitForReadable(type => {
                       if (synchronous) { resolved = true;waitResult = type; }
@@ -4064,15 +4117,255 @@ function createWasm() {
               () => PTY_clearSelectFds(readfds, writefds, exceptfds))
       );
 
+  var PIPEFS = {
+  BUCKET_BUFFER_SIZE:8192,
+  mount(mount) {
+        // Do not pollute the real root directory or its child nodes with pipes
+        // Looks like it is OK to create another pseudo-root node not linked to the FS.root hierarchy this way
+        return FS.createNode(null, '/', 16384 | 511 /* 0777 */, 0);
+      },
+  createPipe() {
+        var pipe = {
+          buckets: [],
+          // refcnt 2 because pipe has a read end and a write end. We need to be
+          // able to read from the read end after write end is closed.
+          refcnt : 2,
+        };
+  
+        pipe.buckets.push({
+          buffer: new Uint8Array(PIPEFS.BUCKET_BUFFER_SIZE),
+          offset: 0,
+          roffset: 0
+        });
+  
+        var rName = PIPEFS.nextname();
+        var wName = PIPEFS.nextname();
+        var rNode = FS.createNode(PIPEFS.root, rName, 4096, 0);
+        var wNode = FS.createNode(PIPEFS.root, wName, 4096, 0);
+  
+        rNode.pipe = pipe;
+        wNode.pipe = pipe;
+  
+        var readableStream = FS.createStream({
+          path: rName,
+          node: rNode,
+          flags: 0,
+          seekable: false,
+          stream_ops: PIPEFS.stream_ops
+        });
+        rNode.stream = readableStream;
+  
+        var writableStream = FS.createStream({
+          path: wName,
+          node: wNode,
+          flags: 1,
+          seekable: false,
+          stream_ops: PIPEFS.stream_ops
+        });
+        wNode.stream = writableStream;
+  
+        return {
+          readable_fd: readableStream.fd,
+          writable_fd: writableStream.fd
+        };
+      },
+  stream_ops:{
+  poll(stream) {
+          var pipe = stream.node.pipe;
+  
+          if ((stream.flags & 2097155) === 1) {
+            return (256 | 4);
+          }
+          if (pipe.buckets.length > 0) {
+            for (var i = 0; i < pipe.buckets.length; i++) {
+              var bucket = pipe.buckets[i];
+              if (bucket.offset - bucket.roffset > 0) {
+                return (64 | 1);
+              }
+            }
+          }
+  
+          return 0;
+        },
+  ioctl(stream, request, varargs) {
+          return 28;
+        },
+  fsync(stream) {
+          return 28;
+        },
+  read(stream, buffer, offset, length, position /* ignored */) {
+          var pipe = stream.node.pipe;
+          var currentLength = 0;
+  
+          for (var i = 0; i < pipe.buckets.length; i++) {
+            var bucket = pipe.buckets[i];
+            currentLength += bucket.offset - bucket.roffset;
+          }
+  
+          var data = buffer.subarray(offset, offset + length);
+  
+          if (length <= 0) {
+            return 0;
+          }
+          if (currentLength == 0) {
+            // Behave as if the read end is always non-blocking
+            throw new FS.ErrnoError(6);
+          }
+          var toRead = Math.min(currentLength, length);
+  
+          var totalRead = toRead;
+          var toRemove = 0;
+  
+          for (var i = 0; i < pipe.buckets.length; i++) {
+            var currBucket = pipe.buckets[i];
+            var bucketSize = currBucket.offset - currBucket.roffset;
+  
+            if (toRead <= bucketSize) {
+              var tmpSlice = currBucket.buffer.subarray(currBucket.roffset, currBucket.offset);
+              if (toRead < bucketSize) {
+                tmpSlice = tmpSlice.subarray(0, toRead);
+                currBucket.roffset += toRead;
+              } else {
+                toRemove++;
+              }
+              data.set(tmpSlice);
+              break;
+            } else {
+              var tmpSlice = currBucket.buffer.subarray(currBucket.roffset, currBucket.offset);
+              data.set(tmpSlice);
+              data = data.subarray(tmpSlice.byteLength);
+              toRead -= tmpSlice.byteLength;
+              toRemove++;
+            }
+          }
+  
+          if (toRemove && toRemove == pipe.buckets.length) {
+            // Do not generate excessive garbage in use cases such as
+            // write several bytes, read everything, write several bytes, read everything...
+            toRemove--;
+            pipe.buckets[toRemove].offset = 0;
+            pipe.buckets[toRemove].roffset = 0;
+          }
+  
+          pipe.buckets.splice(0, toRemove);
+  
+          return totalRead;
+        },
+  write(stream, buffer, offset, length, position /* ignored */) {
+          var pipe = stream.node.pipe;
+  
+          var data = buffer.subarray(offset, offset + length);
+  
+          var dataLen = data.byteLength;
+          if (dataLen <= 0) {
+            return 0;
+          }
+  
+          var currBucket = null;
+  
+          if (pipe.buckets.length == 0) {
+            currBucket = {
+              buffer: new Uint8Array(PIPEFS.BUCKET_BUFFER_SIZE),
+              offset: 0,
+              roffset: 0
+            };
+            pipe.buckets.push(currBucket);
+          } else {
+            currBucket = pipe.buckets[pipe.buckets.length - 1];
+          }
+  
+          assert(currBucket.offset <= PIPEFS.BUCKET_BUFFER_SIZE);
+  
+          var freeBytesInCurrBuffer = PIPEFS.BUCKET_BUFFER_SIZE - currBucket.offset;
+          if (freeBytesInCurrBuffer >= dataLen) {
+            currBucket.buffer.set(data, currBucket.offset);
+            currBucket.offset += dataLen;
+            return dataLen;
+          } else if (freeBytesInCurrBuffer > 0) {
+            currBucket.buffer.set(data.subarray(0, freeBytesInCurrBuffer), currBucket.offset);
+            currBucket.offset += freeBytesInCurrBuffer;
+            data = data.subarray(freeBytesInCurrBuffer, data.byteLength);
+          }
+  
+          var numBuckets = (data.byteLength / PIPEFS.BUCKET_BUFFER_SIZE) | 0;
+          var remElements = data.byteLength % PIPEFS.BUCKET_BUFFER_SIZE;
+  
+          for (var i = 0; i < numBuckets; i++) {
+            var newBucket = {
+              buffer: new Uint8Array(PIPEFS.BUCKET_BUFFER_SIZE),
+              offset: PIPEFS.BUCKET_BUFFER_SIZE,
+              roffset: 0
+            };
+            pipe.buckets.push(newBucket);
+            newBucket.buffer.set(data.subarray(0, PIPEFS.BUCKET_BUFFER_SIZE));
+            data = data.subarray(PIPEFS.BUCKET_BUFFER_SIZE, data.byteLength);
+          }
+  
+          if (remElements > 0) {
+            var newBucket = {
+              buffer: new Uint8Array(PIPEFS.BUCKET_BUFFER_SIZE),
+              offset: data.byteLength,
+              roffset: 0
+            };
+            pipe.buckets.push(newBucket);
+            newBucket.buffer.set(data);
+          }
+  
+          return dataLen;
+        },
+  close(stream) {
+          var pipe = stream.node.pipe;
+          pipe.refcnt--;
+          if (pipe.refcnt === 0) {
+            pipe.buckets = null;
+          }
+        },
+  },
+  nextname() {
+        if (!PIPEFS.nextname.current) {
+          PIPEFS.nextname.current = 0;
+        }
+        return 'pipe[' + (PIPEFS.nextname.current++) + ']';
+      },
+  };
   
   
   
-  function xterm_pty_old_poll(fds, nfds, timeout) {
+  function ___syscall_pipe(fdPtr) {
   if (ENVIRONMENT_IS_PTHREAD)
-    return proxyToMainThread(5, 1, fds, nfds, timeout);
+    return proxyToMainThread(6, 1, fdPtr);
   
   try {
   
+      if (fdPtr == 0) {
+        throw new FS.ErrnoError(21);
+      }
+  
+      var res = PIPEFS.createPipe();
+  
+      HEAP32[((fdPtr)>>2)] = res.readable_fd;
+      HEAP32[(((fdPtr)+(4))>>2)] = res.writable_fd;
+  
+      return 0;
+    } catch (e) {
+    if (typeof FS == 'undefined' || !(e.name === 'ErrnoError')) throw e;
+    return -e.errno;
+  }
+  
+  }
+  
+
+  
+  
+  
+  var xterm_pty_old_poll = 
+  function(fds, nfds, timeout) {
+  if (ENVIRONMENT_IS_PTHREAD)
+    return proxyToMainThread(7, 1, fds, nfds, timeout);
+  
+  try {
+  
+      return PTY_pollWake.scan((scan) => {
       while (true) {
         var nonzero = 0;
         var ttyStream = null;
@@ -4083,6 +4376,7 @@ function createWasm() {
           var mask = fd < 0 ? 0 : 32;
           var stream = FS.getStream(fd);
           if (stream) {
+            if ((events & 1) && stream.node && stream.node.pipe) scan.pipes.add(stream.node.pipe);
             mask = SYSCALLS.DEFAULT_POLLMASK;
             if (stream.stream_ops.poll) {
               if (stream.tty) ttyStream = stream;
@@ -4099,13 +4393,14 @@ function createWasm() {
         ttyStream.stream_ops.poll(ttyStream, timeout);
         timeout = 0;
       }
+      });
     } catch (e) {
     if (typeof FS == 'undefined' || !(e.name === 'ErrnoError')) throw e;
     return -e.errno;
   }
   
   }
-  
+  ;
   
   var ___syscall_poll = (fds, nfds, timeout) => PTY_wrapPoll(() => xterm_pty_old_poll(fds, nfds, timeout), timeout);
 
@@ -4218,7 +4513,7 @@ function createWasm() {
   
   function __emscripten_runtime_keepalive_clear() {
   if (ENVIRONMENT_IS_PTHREAD)
-    return proxyToMainThread(6, 1);
+    return proxyToMainThread(8, 1);
   
       noExitRuntime = false;
       runtimeKeepaliveCounter = 0;
@@ -4308,7 +4603,7 @@ function createWasm() {
   
   function xterm_pty_old_fd_read(fd, iov, iovcnt, pnum) {
   if (ENVIRONMENT_IS_PTHREAD)
-    return proxyToMainThread(7, 1, fd, iov, iovcnt, pnum);
+    return proxyToMainThread(9, 1, fd, iov, iovcnt, pnum);
   
   try {
   
@@ -4366,9 +4661,9 @@ function createWasm() {
   
   
   
-  function _fd_write(fd, iov, iovcnt, pnum) {
+  function xterm_pty_old_fd_write(fd, iov, iovcnt, pnum) {
   if (ENVIRONMENT_IS_PTHREAD)
-    return proxyToMainThread(8, 1, fd, iov, iovcnt, pnum);
+    return proxyToMainThread(11, 1, fd, iov, iovcnt, pnum);
   
   try {
   
@@ -4381,6 +4676,24 @@ function createWasm() {
     return e.errno;
   }
   
+  }
+  
+  
+  
+  
+  
+  
+  function _fd_write(fd, iov, iovcnt, pnum) {
+  if (ENVIRONMENT_IS_PTHREAD)
+    return proxyToMainThread(10, 1, fd, iov, iovcnt, pnum);
+  
+          const result = xterm_pty_old_fd_write(fd, iov, iovcnt, pnum);
+          if (result === 0 && HEAPU32[((pnum)>>2)] > 0) {
+              const stream = FS.getStream(fd);
+              if (stream && stream.stream_ops === PIPEFS.stream_ops) PTY_pollWake.written(stream.node.pipe);
+          }
+          return result;
+      
   }
   
 
@@ -4713,10 +5026,13 @@ var proxiedFunctionTable = [
   pthreadCreateProxied,
   xterm_pty_old_newselect,
   PTY_waitForReadableWithAtomicImpl,
+  PTY_finishPoll,
+  ___syscall_pipe,
   xterm_pty_old_poll,
   __emscripten_runtime_keepalive_clear,
   xterm_pty_old_fd_read,
-  _fd_write
+  _fd_write,
+  xterm_pty_old_fd_write
 ];
 
 var wasmImports = {
@@ -4730,6 +5046,8 @@ var wasmImports = {
   __pthread_create_js: ___pthread_create_js,
   /** @export */
   __syscall__newselect: ___syscall__newselect,
+  /** @export */
+  __syscall_pipe: ___syscall_pipe,
   /** @export */
   __syscall_poll: ___syscall_poll,
   /** @export */

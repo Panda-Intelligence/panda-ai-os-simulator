@@ -1,29 +1,105 @@
 --- a/xterm-pty/emscripten-pty.js
 +++ b/xterm-pty/emscripten-pty.js
-@@ -85,9 +85,13 @@
+@@ -46,6 +46,7 @@
+ 
+ // Rename fd_read and its config to internal $xterm_pty_old_fd_read - we're going to wrap it.
+ renameFuncKeys('fd_read', '$xterm_pty_old_fd_read');
++renameFuncKeys('fd_write', '$xterm_pty_old_fd_write');
+ 
+ // Same for __syscall__newselect and __syscall_poll.
+ renameFuncKeys('__syscall__newselect', '$xterm_pty_old_newselect');
+@@ -84,13 +85,79 @@
+         throw new FS.ErrnoError({{{ 1000 + cDefs.EAGAIN }}});
      },
  
-     $PTY_waitForReadableWithCallback__deps: ['$PTY', '$PTY_pollTimeout'],
+-    $PTY_waitForReadableWithCallback__deps: ['$PTY', '$PTY_pollTimeout'],
 -    $PTY_waitForReadableWithCallback: (callback) => {
 -        if (PTY_pollTimeout === 0) {
 -            return callback(PTY.readable ? 0 /* ready */ : 2 /* timeout */);
++    $PTY_pollWake__deps: [
++#if PTHREADS
++        '$PThread',
++#endif
++    ],
++    $PTY_pollWake: {
++        pending: {},
++        caller: () => {
++#if PTHREADS
++            return PThread.currentProxiedOperationCallerThread || 0;
++#else
++            return 0;
++#endif
++        },
++        scan: (impl) => {
++            const caller = PTY_pollWake.caller();
++            const scan = { pipes: new Set(), ready: false };
++            PTY_pollWake.pending[caller] = scan;
++            try {
++                const result = impl(scan);
++                delete PTY_pollWake.pending[caller];
++                return result;
++            } catch (error) {
++                if (error == null || error.errno !== {{{ 1000 + cDefs.EAGAIN }}}) delete PTY_pollWake.pending[caller];
++                throw error;
++            }
++        },
++        written: (pipe) => {
++            for (const scan of Object.values(PTY_pollWake.pending)) {
++                if (scan.pipes.has(pipe)) {
++                    scan.ready = true;
++                    if (scan.notify) scan.notify();
++                }
++            }
++        },
++    },
++
++    $PTY_finishPoll__deps: ['$PTY_pollWake'],
++    $PTY_finishPoll__proxy: 'sync',
++    $PTY_finishPoll: () => { delete PTY_pollWake.pending[PTY_pollWake.caller()]; },
++
++    fd_write__deps: ['$xterm_pty_old_fd_write', '$PTY_pollWake', '$FS', '$PIPEFS'],
++    fd_write__proxy: 'sync',
++    fd_write: (fd, iov, iovcnt, pnum) => {
++        const result = xterm_pty_old_fd_write(fd, iov, iovcnt, pnum);
++        if (result === 0 && {{{ makeGetValue('pnum', 0, 'u32') }}} > 0) {
++            const stream = FS.getStream(fd);
++            if (stream && stream.stream_ops === PIPEFS.stream_ops) PTY_pollWake.written(stream.node.pipe);
++        }
++        return result;
++    },
++
++    $PTY_waitForReadableWithCallback__deps: ['$PTY', '$PTY_pollTimeout', '$PTY_pollWake'],
 +    $PTY_waitForReadableWithCallback: (callback, timeout, allowQueuedInput) => {
 +        if (allowQueuedInput === undefined) allowQueuedInput = true;
 +        if (timeout === undefined) timeout = PTY_pollTimeout;
-+        // 已排队的数据必须先于订阅生效，不能等待下一批输入。
++        const caller = PTY_pollWake.caller();
++        const scan = !allowQueuedInput && PTY_pollWake.pending[caller];
++        const finish = (type) => {
++            if (scan && PTY_pollWake.pending[caller] === scan) delete PTY_pollWake.pending[caller];
++            callback(type);
++        };
++        if (scan && scan.ready) return finish(0);
 +        if (allowQueuedInput && PTY.readable) return callback(0 /* ready */);
 +        if (timeout === 0) {
-+            return callback(allowQueuedInput && PTY.readable ? 0 /* ready */ : 2 /* timeout */);
++            return finish(allowQueuedInput && PTY.readable ? 0 /* ready */ : 2 /* timeout */);
          }
          let handlerReadable, handlerSignal, timeoutId;
          new Promise((resolve) => {
-@@ -98,11 +102,12 @@
++            if (scan) {
++                scan.notify = () => resolve(0);
++                if (scan.ready) resolve(0);
++            }
+             handlerReadable = PTY.onReadable(() => resolve(0 /* ready */));
+ 
+             // We need to stop select(2) when a signal is caught.
+@@ -98,11 +165,12 @@
              // TODO: In fact, it should be stopped "when a signal handler is called," not "a the signal is received."
              // If the signal handler is set as SIG_IGN, select(2) should not be stopped.
              handlerSignal = PTY.onSignal(() => resolve(1 /* interrupted */));
-+            if (allowQueuedInput && PTY.readable) resolve(0 /* ready */);
- 
+-
 -            if (PTY_pollTimeout >= 0) {
++            if (allowQueuedInput && PTY.readable) resolve(0 /* ready */);
++
 +            if (timeout >= 0) {
                  // if negative timeout, don't stop early (in poll-like functions it means infinite wait),
                  // otherwise wait specified number of ms.
@@ -32,7 +108,16 @@
              }
          })
          .then(type => {
-@@ -122,23 +127,24 @@
+@@ -110,7 +178,7 @@
+             handlerSignal.dispose();
+             // note: it's fine to call even with undefined timeoutId
+             clearTimeout(timeoutId);
+-            callback(type);
++            finish(type);
+         });
+     },
+ 
+@@ -122,23 +190,24 @@
      },
  
      $PTY_waitForReadableWithAtomicImpl__deps: ['$PTY_waitForReadableWithCallback'],
@@ -61,7 +146,7 @@
          Atomics.wait(HEAP32, PTY_atomicIndex, -1);
          callback(HEAP32[PTY_atomicIndex]);
      },
-@@ -172,7 +178,7 @@
+@@ -172,7 +241,7 @@
                          wakeUp(0);
                          break;
                  }
@@ -70,10 +155,11 @@
          } else {
              wakeUp(result);
          }
-@@ -182,40 +188,60 @@
+@@ -181,41 +250,60 @@
+     fd_read__async: true,
  #endif
  
-     $PTY_wrapPoll__deps: ['$PTY_waitForReadable', '$PTY_handleSleep'],
+-    $PTY_wrapPoll__deps: ['$PTY_waitForReadable', '$PTY_handleSleep'],
 -    $PTY_wrapPoll: (impl) => PTY_handleSleep((wakeUp) => {
 -        let result = impl();
 -        // Did this call return our variant of EAGAIN?
@@ -91,6 +177,7 @@
 -                    case 2: /* timeout */
 -                        wakeUp(0);
 -                        break;
++    $PTY_wrapPoll__deps: ['$PTY_waitForReadable', '$PTY_handleSleep', '$PTY_finishPoll'],
 +    $PTY_wrapPoll: (impl, timeout, onTimeout) => PTY_handleSleep((wakeUp) => {
 +        const deadline = timeout < 0 ? Infinity : performance.now() + timeout;
 +        const resume = (interrupted) => {
@@ -100,6 +187,7 @@
 +                if (result !== -{{{ 1000 + cDefs.EAGAIN }}}) return wakeUp(result);
 +                const remaining = deadline - performance.now();
 +                if (remaining <= 0) {
++                    PTY_finishPoll();
 +                    if (onTimeout) onTimeout();
 +                    return wakeUp(0);
                  }
@@ -107,8 +195,6 @@
 -        } else {
 -            wakeUp(result);
 -        }
-+                // 非 TTY 就绪不会通知 PTY；为每次宿主等待设置有界切片，
-+                // 包括 pthread Atomics.wait，同时保持调用方的绝对截止时间。
 +                let synchronous = true, resolved = false, waitResult;
 +                PTY_waitForReadable(type => {
 +                    if (synchronous) { resolved = true;waitResult = type; }
@@ -155,7 +241,7 @@
  #if !PROXY_TO_PTHREAD
      __syscall_poll__async: true,
  #endif
-@@ -276,6 +302,7 @@
+@@ -276,6 +364,7 @@
      read: (stream, buffer, offset, length) => {
          let readBytes = PTY.read(length);
          if (length && !readBytes.length) {
@@ -165,19 +251,95 @@
          buffer.set(readBytes, offset);
 --- a/emscripten/library_syscall.js
 +++ b/emscripten/library_syscall.js
-@@ -553,6 +553,7 @@
+@@ -553,7 +553,9 @@
      FS.chdir(stream.path);
      return 0;
    },
-+  __syscall__newselect__deps: ['$PTY_askToWaitAgain'],
++  __syscall__newselect__deps: ['$PTY_askToWaitAgain', '$PTY_pollWake'],
    __syscall__newselect: (nfds, readfds, writefds, exceptfds, timeout) => {
++    return PTY_pollWake.scan((scan) => {
      // readfds are supported,
      // writefds checks socket open status
-@@ -563,81 +564,91 @@
+     // exceptfds are supported, although on web, such exceptional conditions never arise in web sockets
+@@ -563,81 +565,94 @@
      assert(nfds <= 64, 'nfds must be less than or equal to 64');  // fd sets have 64 bits // TODO: this could be 1024 based on current musl headers
  #endif
  
 -    var total = 0;
+-
+-    var srcReadLow = (readfds ? {{{ makeGetValue('readfds', 0, 'i32') }}} : 0),
+-        srcReadHigh = (readfds ? {{{ makeGetValue('readfds', 4, 'i32') }}} : 0);
+-    var srcWriteLow = (writefds ? {{{ makeGetValue('writefds', 0, 'i32') }}} : 0),
+-        srcWriteHigh = (writefds ? {{{ makeGetValue('writefds', 4, 'i32') }}} : 0);
+-    var srcExceptLow = (exceptfds ? {{{ makeGetValue('exceptfds', 0, 'i32') }}} : 0),
+-        srcExceptHigh = (exceptfds ? {{{ makeGetValue('exceptfds', 4, 'i32') }}} : 0);
+-
+-    var dstReadLow = 0,
+-        dstReadHigh = 0;
+-    var dstWriteLow = 0,
+-        dstWriteHigh = 0;
+-    var dstExceptLow = 0,
+-        dstExceptHigh = 0;
+-
+-    var allLow = (readfds ? {{{ makeGetValue('readfds', 0, 'i32') }}} : 0) |
+-                 (writefds ? {{{ makeGetValue('writefds', 0, 'i32') }}} : 0) |
+-                 (exceptfds ? {{{ makeGetValue('exceptfds', 0, 'i32') }}} : 0);
+-    var allHigh = (readfds ? {{{ makeGetValue('readfds', 4, 'i32') }}} : 0) |
+-                  (writefds ? {{{ makeGetValue('writefds', 4, 'i32') }}} : 0) |
+-                  (exceptfds ? {{{ makeGetValue('exceptfds', 4, 'i32') }}} : 0);
+-
+-    var check = function(fd, low, high, val) {
+-      return (fd < 32 ? (low & val) : (high & val));
+-    };
+-
+-    for (var fd = 0; fd < nfds; fd++) {
+-      var mask = 1 << (fd % 32);
+-      if (!(check(fd, allLow, allHigh, mask))) {
+-        continue;  // index isn't in the set
+-      }
+-
+-      var stream = SYSCALLS.getStreamFromFD(fd);
+-
+-      var flags = SYSCALLS.DEFAULT_POLLMASK;
+-
+-      if (stream.stream_ops.poll) {
+-        var timeoutInMillis = -1;
+-        if (timeout) {
+-          var tv_sec = (readfds ? {{{ makeGetValue('timeout', C_STRUCTS.timeval.tv_sec, 'i32') }}} : 0),
+-              tv_usec = (readfds ? {{{ makeGetValue('timeout', C_STRUCTS.timeval.tv_usec, 'i32') }}} : 0);
+-          timeoutInMillis = (tv_sec + tv_usec / 1000000) * 1000;
+-        }
+-        flags = stream.stream_ops.poll(stream, timeoutInMillis);
+-      }
+-
+-      if ((flags & {{{ cDefs.POLLIN }}}) && check(fd, srcReadLow, srcReadHigh, mask)) {
+-        fd < 32 ? (dstReadLow = dstReadLow | mask) : (dstReadHigh = dstReadHigh | mask);
+-        total++;
+-      }
+-      if ((flags & {{{ cDefs.POLLOUT }}}) && check(fd, srcWriteLow, srcWriteHigh, mask)) {
+-        fd < 32 ? (dstWriteLow = dstWriteLow | mask) : (dstWriteHigh = dstWriteHigh | mask);
+-        total++;
+-      }
+-      if ((flags & {{{ cDefs.POLLPRI }}}) && check(fd, srcExceptLow, srcExceptHigh, mask)) {
+-        fd < 32 ? (dstExceptLow = dstExceptLow | mask) : (dstExceptHigh = dstExceptHigh | mask);
+-        total++;
+-      }
+-    }
+-
+-    if (readfds) {
+-      {{{ makeSetValue('readfds', '0', 'dstReadLow', 'i32') }}};
+-      {{{ makeSetValue('readfds', '4', 'dstReadHigh', 'i32') }}};
+-    }
+-    if (writefds) {
+-      {{{ makeSetValue('writefds', '0', 'dstWriteLow', 'i32') }}};
+-      {{{ makeSetValue('writefds', '4', 'dstWriteHigh', 'i32') }}};
+-    }
+-    if (exceptfds) {
+-      {{{ makeSetValue('exceptfds', '0', 'dstExceptLow', 'i32') }}};
+-      {{{ makeSetValue('exceptfds', '4', 'dstExceptHigh', 'i32') }}};
+-    }
+-
+-    return total;
 +    var timeoutInMillis = timeout
 +      ? ({{{ makeGetValue('timeout', C_STRUCTS.timeval.tv_sec, 'i32') }}} * 1000
 +         + {{{ makeGetValue('timeout', C_STRUCTS.timeval.tv_usec, 'i32') }}} / 1000)
@@ -185,76 +347,44 @@
 +    while (true) {
 +      var total = 0;
 +      var ttyStream = null;
- 
--    var srcReadLow = (readfds ? {{{ makeGetValue('readfds', 0, 'i32') }}} : 0),
--        srcReadHigh = (readfds ? {{{ makeGetValue('readfds', 4, 'i32') }}} : 0);
--    var srcWriteLow = (writefds ? {{{ makeGetValue('writefds', 0, 'i32') }}} : 0),
--        srcWriteHigh = (writefds ? {{{ makeGetValue('writefds', 4, 'i32') }}} : 0);
--    var srcExceptLow = (exceptfds ? {{{ makeGetValue('exceptfds', 0, 'i32') }}} : 0),
--        srcExceptHigh = (exceptfds ? {{{ makeGetValue('exceptfds', 4, 'i32') }}} : 0);
++
 +      var srcReadLow = (readfds ? {{{ makeGetValue('readfds', 0, 'i32') }}} : 0),
 +          srcReadHigh = (readfds ? {{{ makeGetValue('readfds', 4, 'i32') }}} : 0);
 +      var srcWriteLow = (writefds ? {{{ makeGetValue('writefds', 0, 'i32') }}} : 0),
 +          srcWriteHigh = (writefds ? {{{ makeGetValue('writefds', 4, 'i32') }}} : 0);
 +      var srcExceptLow = (exceptfds ? {{{ makeGetValue('exceptfds', 0, 'i32') }}} : 0),
 +          srcExceptHigh = (exceptfds ? {{{ makeGetValue('exceptfds', 4, 'i32') }}} : 0);
- 
--    var dstReadLow = 0,
--        dstReadHigh = 0;
--    var dstWriteLow = 0,
--        dstWriteHigh = 0;
--    var dstExceptLow = 0,
--        dstExceptHigh = 0;
++
 +      var dstReadLow = 0,
 +          dstReadHigh = 0;
 +      var dstWriteLow = 0,
 +          dstWriteHigh = 0;
 +      var dstExceptLow = 0,
 +          dstExceptHigh = 0;
- 
--    var allLow = (readfds ? {{{ makeGetValue('readfds', 0, 'i32') }}} : 0) |
--                 (writefds ? {{{ makeGetValue('writefds', 0, 'i32') }}} : 0) |
--                 (exceptfds ? {{{ makeGetValue('exceptfds', 0, 'i32') }}} : 0);
--    var allHigh = (readfds ? {{{ makeGetValue('readfds', 4, 'i32') }}} : 0) |
--                  (writefds ? {{{ makeGetValue('writefds', 4, 'i32') }}} : 0) |
--                  (exceptfds ? {{{ makeGetValue('exceptfds', 4, 'i32') }}} : 0);
++
 +      var allLow = (readfds ? {{{ makeGetValue('readfds', 0, 'i32') }}} : 0) |
 +                   (writefds ? {{{ makeGetValue('writefds', 0, 'i32') }}} : 0) |
 +                   (exceptfds ? {{{ makeGetValue('exceptfds', 0, 'i32') }}} : 0);
 +      var allHigh = (readfds ? {{{ makeGetValue('readfds', 4, 'i32') }}} : 0) |
 +                    (writefds ? {{{ makeGetValue('writefds', 4, 'i32') }}} : 0) |
 +                    (exceptfds ? {{{ makeGetValue('exceptfds', 4, 'i32') }}} : 0);
- 
--    var check = function(fd, low, high, val) {
--      return (fd < 32 ? (low & val) : (high & val));
--    };
++
 +      var check = function(fd, low, high, val) {
 +        return (fd < 32 ? (low & val) : (high & val));
 +      };
- 
--    for (var fd = 0; fd < nfds; fd++) {
--      var mask = 1 << (fd % 32);
--      if (!(check(fd, allLow, allHigh, mask))) {
--        continue;  // index isn't in the set
--      }
++
 +      for (var fd = 0; fd < nfds; fd++) {
 +        var mask = 1 << (fd % 32);
 +        if (!(check(fd, allLow, allHigh, mask))) {
 +          continue;  // index isn't in the set
 +        }
- 
--      var stream = SYSCALLS.getStreamFromFD(fd);
++
 +        var stream = SYSCALLS.getStreamFromFD(fd);
- 
--      var flags = SYSCALLS.DEFAULT_POLLMASK;
++
++        if (check(fd, srcReadLow, srcReadHigh, mask) && stream.node && stream.node.pipe) scan.pipes.add(stream.node.pipe);
++
 +        var flags = SYSCALLS.DEFAULT_POLLMASK;
- 
--      if (stream.stream_ops.poll) {
--        var timeoutInMillis = -1;
--        if (timeout) {
--          var tv_sec = (readfds ? {{{ makeGetValue('timeout', C_STRUCTS.timeval.tv_sec, 'i32') }}} : 0),
--              tv_usec = (readfds ? {{{ makeGetValue('timeout', C_STRUCTS.timeval.tv_usec, 'i32') }}} : 0);
--          timeoutInMillis = (tv_sec + tv_usec / 1000000) * 1000;
++
 +        if (stream.stream_ops.poll) {
 +          if (stream.tty) ttyStream = stream;
 +          flags = stream.stream_ops.poll(stream, stream.tty ? 0 : timeoutInMillis);
@@ -271,31 +401,21 @@
 +        if ((flags & {{{ cDefs.POLLPRI }}}) && check(fd, srcExceptLow, srcExceptHigh, mask)) {
 +          fd < 32 ? (dstExceptLow = dstExceptLow | mask) : (dstExceptHigh = dstExceptHigh | mask);
 +          total++;
-         }
--        flags = stream.stream_ops.poll(stream, timeoutInMillis);
-       }
- 
--      if ((flags & {{{ cDefs.POLLIN }}}) && check(fd, srcReadLow, srcReadHigh, mask)) {
--        fd < 32 ? (dstReadLow = dstReadLow | mask) : (dstReadHigh = dstReadHigh | mask);
--        total++;
++        }
++      }
++
 +      // 等待前不得清空调用方 fd 集；唤醒重试仍需使用原始关注项。
 +      if (!total && timeoutInMillis) {
 +        if (!ttyStream) PTY_askToWaitAgain(timeoutInMillis);
 +        ttyStream.stream_ops.poll(ttyStream, timeoutInMillis);
 +        timeoutInMillis = 0;
 +        continue;
-       }
--      if ((flags & {{{ cDefs.POLLOUT }}}) && check(fd, srcWriteLow, srcWriteHigh, mask)) {
--        fd < 32 ? (dstWriteLow = dstWriteLow | mask) : (dstWriteHigh = dstWriteHigh | mask);
--        total++;
++      }
 +
 +      if (readfds) {
 +        {{{ makeSetValue('readfds', '0', 'dstReadLow', 'i32') }}};
 +        {{{ makeSetValue('readfds', '4', 'dstReadHigh', 'i32') }}};
-       }
--      if ((flags & {{{ cDefs.POLLPRI }}}) && check(fd, srcExceptLow, srcExceptHigh, mask)) {
--        fd < 32 ? (dstExceptLow = dstExceptLow | mask) : (dstExceptHigh = dstExceptHigh | mask);
--        total++;
++      }
 +      if (writefds) {
 +        {{{ makeSetValue('writefds', '0', 'dstWriteLow', 'i32') }}};
 +        {{{ makeSetValue('writefds', '4', 'dstWriteHigh', 'i32') }}};
@@ -303,32 +423,19 @@
 +      if (exceptfds) {
 +        {{{ makeSetValue('exceptfds', '0', 'dstExceptLow', 'i32') }}};
 +        {{{ makeSetValue('exceptfds', '4', 'dstExceptHigh', 'i32') }}};
-       }
--    }
- 
--    if (readfds) {
--      {{{ makeSetValue('readfds', '0', 'dstReadLow', 'i32') }}};
--      {{{ makeSetValue('readfds', '4', 'dstReadHigh', 'i32') }}};
--    }
--    if (writefds) {
--      {{{ makeSetValue('writefds', '0', 'dstWriteLow', 'i32') }}};
--      {{{ makeSetValue('writefds', '4', 'dstWriteHigh', 'i32') }}};
++      }
++
 +      return total;
-     }
--    if (exceptfds) {
--      {{{ makeSetValue('exceptfds', '0', 'dstExceptLow', 'i32') }}};
--      {{{ makeSetValue('exceptfds', '4', 'dstExceptHigh', 'i32') }}};
--    }
--
--    return total;
++    }
++    });
    },
    _msync_js__i53abi: true,
    _msync_js: (addr, len, prot, flags, fd, offset) => {
-@@ -649,25 +660,34 @@
+@@ -649,25 +664,37 @@
      var stream = SYSCALLS.getStreamFromFD(fd);
      return 0; // we can't do anything synchronously; the in-memory FS is already synced to
    },
-+  __syscall_poll__deps: ['$PTY_askToWaitAgain'],
++  __syscall_poll__deps: ['$PTY_askToWaitAgain', '$PTY_pollWake'],
    __syscall_poll: (fds, nfds, timeout) => {
 -    var nonzero = 0;
 -    for (var i = 0; i < nfds; i++) {
@@ -341,6 +448,14 @@
 -        mask = SYSCALLS.DEFAULT_POLLMASK;
 -        if (stream.stream_ops.poll) {
 -          mask = stream.stream_ops.poll(stream, -1);
+-        }
+-      }
+-      mask &= events | {{{ cDefs.POLLERR }}} | {{{ cDefs.POLLHUP }}};
+-      if (mask) nonzero++;
+-      {{{ makeSetValue('pollfd', C_STRUCTS.pollfd.revents, 'mask', 'i16') }}};
+-    }
+-    return nonzero;
++    return PTY_pollWake.scan((scan) => {
 +    while (true) {
 +      var nonzero = 0;
 +      var ttyStream = null;
@@ -351,26 +466,24 @@
 +        var mask = fd < 0 ? 0 : {{{ cDefs.POLLNVAL }}};
 +        var stream = FS.getStream(fd);
 +        if (stream) {
++          if ((events & {{{ cDefs.POLLIN }}}) && stream.node && stream.node.pipe) scan.pipes.add(stream.node.pipe);
 +          mask = SYSCALLS.DEFAULT_POLLMASK;
 +          if (stream.stream_ops.poll) {
 +            if (stream.tty) ttyStream = stream;
 +            mask = stream.stream_ops.poll(stream, stream.tty ? 0 : -1);
 +          }
-         }
++        }
 +        mask &= events | {{{ cDefs.POLLERR }}} | {{{ cDefs.POLLHUP }}} | {{{ cDefs.POLLNVAL }}};
 +        if (mask) nonzero++;
 +        {{{ makeSetValue('pollfd', C_STRUCTS.pollfd.revents, 'mask', 'i16') }}};
-       }
--      mask &= events | {{{ cDefs.POLLERR }}} | {{{ cDefs.POLLHUP }}};
--      if (mask) nonzero++;
--      {{{ makeSetValue('pollfd', C_STRUCTS.pollfd.revents, 'mask', 'i16') }}};
++      }
 +      // 先检查全部描述符；只有没有任何就绪项时才允许 PTY 等待。
 +      if (nonzero || !timeout) return nonzero;
 +      if (!ttyStream) PTY_askToWaitAgain(timeout);
 +      ttyStream.stream_ops.poll(ttyStream, timeout);
 +      timeout = 0;
-     }
--    return nonzero;
++    }
++    });
    },
    __syscall_getcwd__deps: ['$lengthBytesUTF8', '$stringToUTF8'],
    __syscall_getcwd: (buf, size) => {
