@@ -3843,6 +3843,7 @@ function createWasm() {
 
   
   
+  
   function xterm_pty_old_newselect(nfds, readfds, writefds, exceptfds, timeout) {
   if (ENVIRONMENT_IS_PTHREAD)
     return proxyToMainThread(3, 1, nfds, readfds, writefds, exceptfds, timeout);
@@ -3918,7 +3919,8 @@ function createWasm() {
         }
   
         // 等待前不得清空调用方 fd 集；唤醒重试仍需使用原始关注项。
-        if (!total && ttyStream && timeoutInMillis) {
+        if (!total && timeoutInMillis) {
+          if (!ttyStream) PTY_askToWaitAgain(timeoutInMillis);
           ttyStream.stream_ops.poll(ttyStream, timeoutInMillis);
           timeoutInMillis = 0;
           continue;
@@ -3948,12 +3950,13 @@ function createWasm() {
   
   
   
-  var PTY_waitForReadableWithCallback = (callback, timeout) => {
+  var PTY_waitForReadableWithCallback = (callback, timeout, allowQueuedInput) => {
+          if (allowQueuedInput === undefined) allowQueuedInput = true;
           if (timeout === undefined) timeout = PTY_pollTimeout;
           // 已排队的数据必须先于订阅生效，不能等待下一批输入。
-          if (PTY.readable) return callback(0 /* ready */);
+          if (allowQueuedInput && PTY.readable) return callback(0 /* ready */);
           if (timeout === 0) {
-              return callback(PTY.readable ? 0 /* ready */ : 2 /* timeout */);
+              return callback(allowQueuedInput && PTY.readable ? 0 /* ready */ : 2 /* timeout */);
           }
           let handlerReadable, handlerSignal, timeoutId;
           new Promise((resolve) => {
@@ -3964,7 +3967,7 @@ function createWasm() {
               // TODO: In fact, it should be stopped "when a signal handler is called," not "a the signal is received."
               // If the signal handler is set as SIG_IGN, select(2) should not be stopped.
               handlerSignal = PTY.onSignal(() => resolve(1 /* interrupted */));
-              if (PTY.readable) resolve(0 /* ready */);
+              if (allowQueuedInput && PTY.readable) resolve(0 /* ready */);
   
               if (timeout >= 0) {
                   // if negative timeout, don't stop early (in poll-like functions it means infinite wait),
@@ -3982,26 +3985,27 @@ function createWasm() {
       };
   
   var PTY_waitForReadableWithAtomicImpl = 
-  function(atomicIndex, timeout) {
+  function(atomicIndex, timeout, allowQueuedInput) {
   if (ENVIRONMENT_IS_PTHREAD)
-    return proxyToMainThread(4, 0, atomicIndex, timeout);
+    return proxyToMainThread(4, 0, atomicIndex, timeout, allowQueuedInput);
   
           PTY_waitForReadableWithCallback(type => {
               Atomics.store(HEAP32, atomicIndex, type);
               Atomics.notify(HEAP32, atomicIndex);
-          }, timeout);
+          }, timeout, allowQueuedInput);
       
   }
   ;
   
   var PTY_atomicIndex = 0;
   
-  var PTY_waitForReadableWithAtomic = (callback, timeout) => {
+  var PTY_waitForReadableWithAtomic = (callback, timeout, allowQueuedInput) => {
+          if (allowQueuedInput === undefined) allowQueuedInput = true;
           if (!PTY_atomicIndex) {
               PTY_atomicIndex = _malloc(4) >> 2;
           }
           HEAP32[PTY_atomicIndex] = -1;
-          PTY_waitForReadableWithAtomicImpl(PTY_atomicIndex, timeout);
+          PTY_waitForReadableWithAtomicImpl(PTY_atomicIndex, timeout, allowQueuedInput);
           Atomics.wait(HEAP32, PTY_atomicIndex, -1);
           callback(HEAP32[PTY_atomicIndex]);
       };
@@ -4031,7 +4035,7 @@ function createWasm() {
                   PTY_waitForReadable(type => {
                       if (synchronous) { resolved = true;waitResult = type; }
                       else resume(type === 1 /* interrupted */);
-                  }, Math.min(10, remaining));
+                  }, Math.min(10, remaining), false);
                   synchronous = false;
                   if (!resolved) return;
                   if (waitResult === 1 /* interrupted */) return wakeUp(-27);
@@ -4062,6 +4066,7 @@ function createWasm() {
 
   
   
+  
   function xterm_pty_old_poll(fds, nfds, timeout) {
   if (ENVIRONMENT_IS_PTHREAD)
     return proxyToMainThread(5, 1, fds, nfds, timeout);
@@ -4075,7 +4080,7 @@ function createWasm() {
           var pollfd = fds + 8 * i;
           var fd = HEAP32[((pollfd)>>2)];
           var events = HEAP16[(((pollfd)+(4))>>1)];
-          var mask = 32;
+          var mask = fd < 0 ? 0 : 32;
           var stream = FS.getStream(fd);
           if (stream) {
             mask = SYSCALLS.DEFAULT_POLLMASK;
@@ -4084,12 +4089,13 @@ function createWasm() {
               mask = stream.stream_ops.poll(stream, stream.tty ? 0 : -1);
             }
           }
-          mask &= events | 8 | 16;
+          mask &= events | 8 | 16 | 32;
           if (mask) nonzero++;
           HEAP16[(((pollfd)+(6))>>1)] = mask;
         }
         // 先检查全部描述符；只有没有任何就绪项时才允许 PTY 等待。
-        if (nonzero || !ttyStream || !timeout) return nonzero;
+        if (nonzero || !timeout) return nonzero;
+        if (!ttyStream) PTY_askToWaitAgain(timeout);
         ttyStream.stream_ops.poll(ttyStream, timeout);
         timeout = 0;
       }

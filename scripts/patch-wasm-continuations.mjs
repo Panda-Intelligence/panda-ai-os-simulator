@@ -144,16 +144,18 @@ export function assertWasmPtySource(source) {
       || compact(calls[1].getText(file)) !== "ttyStream.stream_ops.poll(ttyStream,timeout)") fail("pty_source_poll_scan");
   let readyBeforeWait = false;
   function findReady(node) {
-    if (ts.isIfStatement(node) && compact(node.expression.getText(file)) === "nonzero||!ttyStream||!timeout"
+    if (ts.isIfStatement(node) && compact(node.expression.getText(file)) === "nonzero||!timeout"
         && /returnnonzero[;}]/.test(compact(node.thenStatement.getText(file)))) readyBeforeWait = true;
     ts.forEachChild(node, findReady);
   }
   findReady(functions[0]);
   if (!readyBeforeWait) fail("pty_source_ready_before_wait");
+  if (!compact(functions[0].getText(file)).includes("if(!ttyStream)PTY_askToWaitAgain(timeout)")) fail("pty_source_pipe_wait");
   const wait = variables.get("PTY_waitForReadableWithCallback");
-  if (!wait || wait.parameters?.map(node => node.name.getText(file)).join(",") !== "callback,timeout") fail("pty_source_wait_arguments");
+  if (!wait || wait.parameters?.map(node => node.name.getText(file)).join(",") !== "callback,timeout,allowQueuedInput") fail("pty_source_wait_arguments");
   const waitText = compact(wait.getText(file));
-  if (waitText.indexOf("if(PTY.readable)") < 0 || waitText.indexOf("if(PTY.readable)") > waitText.indexOf("PTY.onReadable")) fail("pty_source_already_readable");
+  if (waitText.indexOf("if(allowQueuedInput&&PTY.readable)") < 0 || waitText.indexOf("if(allowQueuedInput&&PTY.readable)") > waitText.indexOf("PTY.onReadable")) fail("pty_source_already_readable");
+  if (!compact(variables.get("PTY_wrapPoll").getText(file)).includes("Math.min(10,remaining),false")) fail("pty_source_poll_queued_input");
   const tty = variables.get("TTY");
   if (!tty || !compact(tty.getText(file)).includes("stream.flags&2048")) fail("pty_source_nonblocking_read");
   const selectFunctions = [];
@@ -166,6 +168,7 @@ export function assertWasmPtySource(source) {
       "nfds,readfds,writefds,exceptfds,timeout") fail("pty_source_select_arguments");
   const selectText = compact(selectFunctions[0].getText(file));
   if (!selectText.includes("stream.tty?0:timeoutInMillis") || !selectText.includes("ttyStream.stream_ops.poll(ttyStream,timeoutInMillis)")) fail("pty_source_select_scan");
+  if (!selectText.includes("if(!total&&timeoutInMillis)") || !selectText.includes("if(!ttyStream)PTY_askToWaitAgain(timeoutInMillis)")) fail("pty_source_select_pipe_wait");
   const selectWrapper = variables.get("___syscall__newselect");
   if (!selectWrapper || !compact(selectWrapper.getText(file)).includes("PTY_selectTimeout(timeout)")) fail("pty_source_select_timeout_owner");
   return source;

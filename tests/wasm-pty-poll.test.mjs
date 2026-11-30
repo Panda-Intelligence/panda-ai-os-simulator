@@ -153,8 +153,10 @@ for (const wrapper of ["poll", "select"]) {
     assert.equal(result, 1);assert.equal(waits, 5000);assert.equal(r.subscriptionCount(), 0);
   });
 
-  test(`complete emitted ${wrapper} rescans late readiness after a real cross-thread atomic wait`, async () => {
+  for (const queuedRootInput of [false, true]) {
+  test(`complete emitted ${wrapper} rescans late readiness after a real cross-thread atomic wait ${queuedRootInput ? "with" : "without"} unrelated queued UART`, async () => {
     const root = runtime(), ready = new Int32Array(new SharedArrayBuffer(4)), nodes = functions.get("green");
+    if (queuedRootInput) root.push([65]);
     const names = ["TTY", "PTY_pollTimeout", "PTY_askToWaitAgain", "PTY_waitForReadableWithAtomic", "PTY_handleSleepWithAtomic", "PTY_atomicIndex", "PTY_wrapPoll", "PTY_selectTimeout", "PTY_clearSelectFds", "___syscall_poll", "___syscall__newselect"];
     const code = names.map(name => `globalThis.${name}=${nodes.get(name)};`).join("\n")
       + "\n" + ["xterm_pty_old_poll", "xterm_pty_old_newselect"].map(name => nodes.get(name)).join("\n");
@@ -171,13 +173,13 @@ for (const wrapper of ["poll", "select"]) {
       state.SYSCALLS.getStreamFromFD = fd => state.FS.getStream(fd);
       state.PTY_handleSleep = state.PTY_handleSleepWithAtomic;
       state.PTY_waitForReadable = state.PTY_waitForReadableWithAtomic;
-      state.PTY_waitForReadableWithAtomicImpl = (atomicIndex,timeout) => parentPort.postMessage({type:'wait',atomicIndex,timeout});
-      if(workerData.wrapper==='poll') { state.HEAP32[0]=0;state.HEAP16[2]=1;state.HEAP32[2]=7;state.HEAP16[6]=1; }
-      else state.HEAP32[4]=1|(1<<7);
-      const result=workerData.wrapper==='poll' ? state.___syscall_poll(0,2,-1) : state.___syscall__newselect(8,16,0,0,0);
-      parentPort.postMessage({type:'result',result,readfds:state.HEAP32[4],revents:state.HEAP16[6]});
+      state.PTY_waitForReadableWithAtomicImpl = (atomicIndex,timeout,allowQueuedInput) => parentPort.postMessage({type:'wait',atomicIndex,timeout,allowQueuedInput});
+      if(workerData.wrapper==='poll') { state.HEAP32[0]=workerData.queuedRootInput?7:0;state.HEAP16[2]=1;if(!workerData.queuedRootInput){state.HEAP32[2]=7;state.HEAP16[6]=1;} }
+      else state.HEAP32[4]=(workerData.queuedRootInput?0:1)|(1<<7);
+      const result=workerData.wrapper==='poll' ? state.___syscall_poll(0,workerData.queuedRootInput?1:2,-1) : state.___syscall__newselect(8,16,0,0,0);
+      parentPort.postMessage({type:'result',result,readfds:state.HEAP32[4],revents:state.HEAP16[workerData.queuedRootInput?3:7]});
       parentPort.close();
-    `, { eval: true, workerData: { heap: root.state.HEAP32.buffer, ready: ready.buffer, code, wrapper } });
+    `, { eval: true, workerData: { heap: root.state.HEAP32.buffer, ready: ready.buffer, code, wrapper, queuedRootInput } });
     let waitCount = 0;
     try {
       const result = await new Promise((resolve, reject) => {
@@ -187,7 +189,8 @@ for (const wrapper of ["poll", "select"]) {
           if (message.type === "result") { clearTimeout(timer);resolve(message);return; }
           try {
             assert.equal(message.type, "wait");assert.ok(message.timeout > 0 && message.timeout <= 10);waitCount++;
-            root.state.PTY_waitForReadableWithAtomicImpl(message.atomicIndex, message.timeout);
+            assert.equal(message.allowQueuedInput, false);
+            root.state.PTY_waitForReadableWithAtomicImpl(message.atomicIndex, message.timeout, message.allowQueuedInput);
             assert.equal(root.subscriptionCount(), 2);
             Atomics.store(ready, 0, 1);
           } catch (error) { clearTimeout(timer);reject(error); }
@@ -195,9 +198,11 @@ for (const wrapper of ["poll", "select"]) {
       });
       assert.equal(result.result, 1);assert.ok(waitCount > 0);
       assert.equal(wrapper === "poll" ? result.revents : result.readfds, wrapper === "poll" ? 1 : 1 << 7);
-      assert.equal(root.subscriptionCount(), 0);assert.equal(root.state.PTY.readable, false);
+      assert.equal(root.subscriptionCount(), 0);assert.equal(root.state.PTY.readable, queuedRootInput);
+      if (queuedRootInput) assert.deepEqual(Array.from(root.state.PTY.read(4)), [65]);
     } finally { await child.terminate(); }
   });
+  }
 }
 
 test("actual source libraries and compiler emissions have pinned provenance", () => {
@@ -261,7 +266,8 @@ test("mixed-fd readiness is returned before a TTY wait in either descriptor orde
 test("TTY-only and non-TTY/invalid descriptors preserve poll behavior", () => {
   const r = runtime();assert.equal(r.poll(0), 0);assert.equal(r.poll(20), -1006);assert.equal(r.state.PTY_pollTimeout, 20);
   assert.equal(r.poll(-1), -1006);assert.equal(r.state.PTY_pollTimeout, -1);r.push([69]);assert.equal(r.poll(10, [0, 7]), 2);
-  assert.deepEqual(Array.from(r.state.PTY.read(4)), [69]);assert.equal(r.poll(20, [7]), 1);assert.equal(r.poll(20, [99]), runtime("red").poll(20, [99]));
+  assert.deepEqual(Array.from(r.state.PTY.read(4)), [69]);assert.equal(r.poll(20, [7]), 1);assert.equal(r.poll(20, [99]), 1);assert.equal(r.state.HEAP16[3], 32);
+  assert.equal(r.poll(0, [-1]), 0);assert.equal(r.state.HEAP16[3], 0);
 });
 
 test("actual pthread proxies retain poll and five-argument select routing", () => {
@@ -331,11 +337,92 @@ test("wait proxy carries each caller timeout instead of the shared root timeout"
     else await new Promise(resolve => setTimeout(resolve, timeout + 2));
     assert.equal(r.state.HEAP32[8], timeout < 0 ? 0 : 2);assert.deepEqual(r.timers, timeout > 0 ? [timeout] : []);
     r.state.ENVIRONMENT_IS_PTHREAD = true;let args;r.state.proxyToMainThread = (...value) => { args = value; };
-    r.state.PTY_waitForReadableWithAtomicImpl(8, timeout);assert.deepEqual(args.slice(1), [0, 8, timeout]);
+    r.state.PTY_waitForReadableWithAtomicImpl(8, timeout, false);assert.deepEqual(args.slice(1), [0, 8, timeout, false]);
   }
 });
 
 test("generated PTY validation is read-only and rejects old emissions", () => {
   assert.throws(() => assertWasmPtySource(sources.get("red")), /pty_source_poll_scan/);
   assert.equal(assertWasmPtySource(sources.get("green")), sources.get("green"));
+});
+
+for (const wrapper of ["poll", "select"]) {
+  test(`pure non-TTY ${wrapper} respects a finite empty-descriptor deadline`, async () => {
+    const r = runtime(), clock = controlledClock(r), original = r.state.FS.getStream;
+    r.state.FS.getStream = fd => fd === 7 ? { stream_ops: { poll: () => 0 } } : original(fd);
+    r.state.PTY_handleSleep = start => new Promise(resolve => start(resolve));
+    if (wrapper === "poll") r.poll(4, [7]); else r.select(4, [7]);
+    let completed = false, value;
+    const pending = Promise.resolve(wrapper === "poll" ? r.state.___syscall_poll(0, 1, 4)
+      : r.state.___syscall__newselect(8, 16, 0, 0, 64)).then(result => {completed = true;value = result;});
+    await Promise.resolve();
+    assert.equal(completed, false, "A positive poll/select timeout must not return immediately just because all descriptors are pipes");
+    await clock.advance(4); await pending;
+    assert.equal(completed, true); assert.equal(value, 0); assert.equal(clock.pending, 0);
+  });
+}
+
+for (const wrapper of ["poll", "select"]) {
+  test(`pure non-TTY ${wrapper} sees late readiness without unrelated UART input`, async () => {
+    const r=runtime(),clock=controlledClock(r),original=r.state.FS.getStream;let ready=false,completed=false,value;
+    r.state.FS.getStream=fd=>fd===7?{stream_ops:{poll:()=>ready?1:0}}:original(fd);
+    r.state.PTY_handleSleep=start=>new Promise(resolve=>start(resolve));
+    if(wrapper==="poll")r.poll(-1,[7]);else r.select(null,[7]);
+    const pending=Promise.resolve(wrapper==="poll"?r.state.___syscall_poll(0,1,-1):r.state.___syscall__newselect(8,16,0,0,0)).then(result=>{completed=true;value=result;});
+    await Promise.resolve();assert.equal(completed,false);ready=true;await clock.advance(10);await pending;
+    assert.equal(value,1);assert.equal(clock.pending,0);assert.equal(r.subscriptionCount(),0);assert.equal(r.state.PTY.readable,false);
+  });
+}
+
+for (const wrapper of ["poll", "select"]) {
+  test(`pure non-TTY ${wrapper} ignores prequeued unrelated UART bytes while waiting`, async () => {
+    const r=runtime(),clock=controlledClock(r),original=r.state.FS.getStream;
+    r.state.FS.getStream=fd=>fd===7?{stream_ops:{poll:()=>0}}:original(fd);
+    r.push([65]);r.state.PTY_handleSleep=start=>new Promise(resolve=>start(resolve));
+    const originalWait=r.state.PTY_waitForReadable;
+    r.state.PTY_waitForReadable=(callback,...args)=>{let synchronous=true;const result=originalWait(type=>{assert.equal(synchronous,false,"Unmonitored queued UART bytes must not spin a pipe-only wait");callback(type);},...args);synchronous=false;return result;};
+    if(wrapper==="poll")r.poll(4,[7]);else r.select(4,[7]);
+    let completed=false;
+    const pending=Promise.resolve(wrapper==="poll"?r.state.___syscall_poll(0,1,4):r.state.___syscall__newselect(8,16,0,0,64)).then(value=>{completed=true;return value;});
+    await Promise.resolve();assert.equal(completed,false);await clock.advance(4);assert.equal(await pending,0);
+    assert.deepEqual(Array.from(r.state.PTY.read(4)),[65]);assert.equal(clock.pending,0);assert.equal(r.subscriptionCount(),0);
+  });
+}
+
+test("atomic wait proxy preserves queued-read defaults and explicit polling isolation", async () => {
+  for (const allowQueuedInput of [true, false]) {
+    const r=runtime(),clock=controlledClock(r);r.push([65]);r.state.HEAP32[8]=-1;
+    r.state.PTY_waitForReadableWithAtomicImpl(8,4,allowQueuedInput);
+    assert.equal(r.state.HEAP32[8],allowQueuedInput?0:-1);
+    await clock.advance(4);assert.equal(r.state.HEAP32[8],allowQueuedInput?0:2);
+    assert.deepEqual(Array.from(r.state.PTY.read(4)),[65]);assert.equal(clock.pending,0);assert.equal(r.subscriptionCount(),0);
+  }
+});
+
+test("raw atomic wait sends its omitted queued-input default across a real thread", async () => {
+  const root=runtime(),nodes=functions.get("green");root.push([65]);
+  const code=["PTY_atomicIndex","PTY_waitForReadableWithAtomic"].map(name=>`globalThis.${name}=${nodes.get(name)};`).join("\n");
+  const child=new Worker(`
+    const {parentPort,workerData}=require('node:worker_threads'),vm=require('node:vm');
+    const state={HEAP32:new Int32Array(workerData.heap),_malloc:()=>256};
+    vm.createContext(state);vm.runInContext(workerData.code,state);
+    state.PTY_waitForReadableWithAtomicImpl=(atomicIndex,timeout,allowQueuedInput)=>parentPort.postMessage({type:'wait',atomicIndex,timeout,allowQueuedInput});
+    state.PTY_waitForReadableWithAtomic(value=>parentPort.postMessage({type:'result',value}),-1);
+    parentPort.close();
+  `,{eval:true,workerData:{heap:root.state.HEAP32.buffer,code}});
+  try {
+    const result=await new Promise((resolve,reject)=>{
+      const timer=setTimeout(()=>reject(new Error("atomic_raw_read_default_test_timeout")),1000);
+      child.on("error",error=>{clearTimeout(timer);reject(error);});
+      child.on("message",message=>{
+        if(message.type==="result"){clearTimeout(timer);resolve(message.value);return;}
+        try {
+          assert.equal(message.type,"wait");assert.equal(message.allowQueuedInput,true);
+          root.state.PTY_waitForReadableWithAtomicImpl(message.atomicIndex,message.timeout,message.allowQueuedInput);
+        } catch(error){clearTimeout(timer);reject(error);}
+      });
+    });
+    assert.equal(result,0);assert.deepEqual(Array.from(root.state.PTY.read(4)),[65]);
+    assert.equal(root.subscriptionCount(),0);assert.deepEqual(root.timers,[]);
+  } finally {await child.terminate();}
 });
