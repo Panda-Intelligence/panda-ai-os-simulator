@@ -124,6 +124,8 @@ export function assertWasmPtySource(source) {
   const functions = [];
   function visit(node) {
     if (ts.isFunctionDeclaration(node) && node.name?.text === "xterm_pty_old_poll") functions.push(node);
+    if (ts.isVariableDeclaration(node) && node.name.getText(file) === "xterm_pty_old_poll"
+        && node.initializer && ts.isFunctionExpression(node.initializer)) functions.push(node.initializer);
     ts.forEachChild(node, visit);
   }
   visit(file);
@@ -144,21 +146,25 @@ export function assertWasmPtySource(source) {
       || compact(calls[1].getText(file)) !== "ttyStream.stream_ops.poll(ttyStream,timeout)") fail("pty_source_poll_scan");
   let readyBeforeWait = false;
   function findReady(node) {
-    if (ts.isIfStatement(node) && compact(node.expression.getText(file)) === "nonzero||!ttyStream||!timeout"
+    if (ts.isIfStatement(node) && compact(node.expression.getText(file)) === "nonzero||!timeout"
         && /returnnonzero[;}]/.test(compact(node.thenStatement.getText(file)))) readyBeforeWait = true;
     ts.forEachChild(node, findReady);
   }
   findReady(functions[0]);
   if (!readyBeforeWait) fail("pty_source_ready_before_wait");
+  if (!compact(functions[0].getText(file)).includes("if(!ttyStream)PTY_askToWaitAgain(timeout)")) fail("pty_source_pipe_wait");
   const wait = variables.get("PTY_waitForReadableWithCallback");
-  if (!wait || wait.parameters?.map(node => node.name.getText(file)).join(",") !== "callback,timeout") fail("pty_source_wait_arguments");
+  if (!wait || wait.parameters?.map(node => node.name.getText(file)).join(",") !== "callback,timeout,allowQueuedInput") fail("pty_source_wait_arguments");
   const waitText = compact(wait.getText(file));
-  if (waitText.indexOf("if(PTY.readable)") < 0 || waitText.indexOf("if(PTY.readable)") > waitText.indexOf("PTY.onReadable")) fail("pty_source_already_readable");
+  if (waitText.indexOf("if(allowQueuedInput&&PTY.readable)") < 0 || waitText.indexOf("if(allowQueuedInput&&PTY.readable)") > waitText.indexOf("PTY.onReadable")) fail("pty_source_already_readable");
+  if (!compact(variables.get("PTY_wrapPoll").getText(file)).includes("Math.min(10,remaining),false")) fail("pty_source_poll_queued_input");
   const tty = variables.get("TTY");
   if (!tty || !compact(tty.getText(file)).includes("stream.flags&2048")) fail("pty_source_nonblocking_read");
   const selectFunctions = [];
   function findSelect(node) {
     if (ts.isFunctionDeclaration(node) && node.name?.text === "xterm_pty_old_newselect") selectFunctions.push(node);
+    if (ts.isVariableDeclaration(node) && node.name.getText(file) === "xterm_pty_old_newselect"
+        && node.initializer && ts.isFunctionExpression(node.initializer)) selectFunctions.push(node.initializer);
     ts.forEachChild(node, findSelect);
   }
   findSelect(file);
@@ -166,8 +172,30 @@ export function assertWasmPtySource(source) {
       "nfds,readfds,writefds,exceptfds,timeout") fail("pty_source_select_arguments");
   const selectText = compact(selectFunctions[0].getText(file));
   if (!selectText.includes("stream.tty?0:timeoutInMillis") || !selectText.includes("ttyStream.stream_ops.poll(ttyStream,timeoutInMillis)")) fail("pty_source_select_scan");
+  if (!selectText.includes("if(!total&&timeoutInMillis)") || !selectText.includes("if(!ttyStream)PTY_askToWaitAgain(timeoutInMillis)")) fail("pty_source_select_pipe_wait");
   const selectWrapper = variables.get("___syscall__newselect");
   if (!selectWrapper || !compact(selectWrapper.getText(file)).includes("PTY_selectTimeout(timeout)")) fail("pty_source_select_timeout_owner");
+  const pipeWake = variables.get("PTY_pollWake");
+  if (!pipeWake || !compact(pipeWake.getText(file)).includes("PThread.currentProxiedOperationCallerThread||0")
+      || !compact(pipeWake.getText(file)).includes("scan.pipes.has(pipe)")) fail("pty_source_pipe_caller");
+  if (!waitText.includes("scan.ready") || !waitText.includes("scan.notify=")
+      || !waitText.includes("deletePTY_pollWake.pending[caller]")) fail("pty_source_pipe_latch");
+  for (const scan of [functions[0], selectFunctions[0]]) {
+    const text = compact(scan.getText(file));
+    if (!text.includes("PTY_pollWake.scan(") || !text.includes("scan.pipes.add(stream.node.pipe)")) fail("pty_source_pipe_scan");
+  }
+  let write;
+  function findWrite(node) {
+    if (ts.isFunctionDeclaration(node) && node.name?.text === "_fd_write") write = node;
+    ts.forEachChild(node, findWrite);
+  }
+  findWrite(file);
+  const writeText = write ? compact(write.getText(file)) : "";
+  if (!writeText.includes("if(ENVIRONMENT_IS_PTHREAD)returnproxyToMainThread(")
+      || !writeText.includes("constresult=xterm_pty_old_fd_write(fd,iov,iovcnt,pnum)")
+      || !/if\(result===0&&HEAPU32\[.*?\]>0\)/.test(writeText)
+      || !writeText.includes("stream.stream_ops===PIPEFS.stream_ops)PTY_pollWake.written(stream.node.pipe)")
+      || !writeText.includes("returnresult")) fail("pty_source_pipe_write");
   return source;
 }
 

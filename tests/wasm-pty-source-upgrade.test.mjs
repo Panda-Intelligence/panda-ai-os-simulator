@@ -11,6 +11,13 @@ const fixture = fileURLToPath(new URL("./fixtures/wasm-pty-source/", import.meta
 const manifest = JSON.parse(readFileSync(new URL("../scripts/wasm-pty-source.json", import.meta.url)));
 const sha = data => createHash("sha256").update(data).digest("hex");
 
+test("the preceding canonical deadline patch remains an accepted upgrade input", () => {
+  assert.ok(manifest.files.find(file => file.key === "pty").previousPatchedSha256
+    .includes("7902c802ccbe216e8a5e94c65d07b442945436700474a60ec24625dbb4390277"));
+  assert.ok(manifest.files.find(file => file.key === "syscall").previousPatchedSha256
+    .includes("8bd2ffad5577a029aaf3d80cc51a5cc0fbd68020ce6555ff0d23ecdc583eacd8"));
+});
+
 function withPreviousSource(check) {
   const dir = mkdtempSync(join(tmpdir(), "panda-pty-source-upgrade-"));
   try {
