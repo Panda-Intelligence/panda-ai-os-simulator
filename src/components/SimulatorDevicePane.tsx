@@ -1,5 +1,5 @@
 import { createSimulatedLocation } from "../simulatorLocation";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { PanelCanvas } from "./PanelCanvas";
 import {
   BROWSER_SIMULATOR_RUNTIME_UNAVAILABLE,
@@ -36,6 +36,9 @@ type PanelDisplayMode = "fit" | "1x" | "2x";
 
 type StatusState = { kind: "message"; text: string } | { kind: "translation"; key: SimulatorTranslationKey };
 type SdBusyState = "idle" | "refresh" | "write" | "read" | "delete" | "backup" | "restore";
+type SdImportOwner = { boardId: string; bridge: SimulatorHostBridge; running: boolean; generation: number };
+type SdImportConfirmation = { id: number; fileName: string };
+type SdImportPending = { id: number; resolve: (confirmed: boolean) => void };
 
 const boardButtonIdByLabel = (
   keyMap: { id: number; label: string; aliases?: string[] }[],
@@ -83,6 +86,7 @@ export function SimulatorDevicePane({
   const [sdPath, setSdPath] = useState("/");
   const [sdEntries, setSdEntries] = useState<SimulatorSdEntry[]>([]);
   const [sdBusy, setSdBusy] = useState<SdBusyState>("idle");
+  const [sdImportConfirmation, setSdImportConfirmation] = useState<SdImportConfirmation | null>(null);
   const [sdMessage, setSdMessage] = useState("");
   const [newFolderName, setNewFolderName] = useState("");
   const serialConsoleRef = useRef<HTMLDivElement | null>(null);
@@ -90,6 +94,10 @@ export function SimulatorDevicePane({
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const folderInputRef = useRef<HTMLInputElement | null>(null);
   const sdImageInputRef = useRef<HTMLInputElement | null>(null);
+  const sdImportDialogRef = useRef<HTMLDialogElement | null>(null);
+  const sdImportPendingRef = useRef<SdImportPending | null>(null);
+  const sdImportSequenceRef = useRef(0);
+  const sdImportActiveRef = useRef(true);
   const firmwarePathRef = useRef("");
   const boardSwitchTokenRef = useRef(0);
   const buttonClickTailRef = useRef<Promise<void>>(Promise.resolve());
@@ -98,6 +106,7 @@ export function SimulatorDevicePane({
   const statusText = status.kind === "message" ? status.text : t(status.key);
   const statusLabel = status.kind === "translation" && status.key === "statusRuntimeUnavailable" ? "NA" : statusText;
   const hostBridge = resolvedHostBridge;
+  const sdImportOwnerRef = useRef<SdImportOwner>({ boardId: board.id, bridge: hostBridge, running, generation: 0 });
   const browserSdAvailable = sdRoot.includes("Browser sandbox");
   const browserSdTransferAvailable = browserSdAvailable
     && typeof hostBridge.exportSdImage === "function"
@@ -110,6 +119,52 @@ export function SimulatorDevicePane({
   const deviceStageClassName = panelDisplayScale > 0
     ? "ide-device-stage ide-device-stage--scroll-scale"
     : "ide-device-stage";
+
+  const isSdImportCurrent = (owner: SdImportOwner) => {
+    const current = sdImportOwnerRef.current;
+    return sdImportActiveRef.current && current.generation === owner.generation && current.boardId === owner.boardId && current.bridge === owner.bridge && !current.running;
+  };
+  const resolveSdImportConfirmation = (id: number, decision: unknown) => {
+    const pending = sdImportPendingRef.current;
+    if (!pending || pending.id !== id) return;
+    sdImportPendingRef.current = null;
+    sdImportDialogRef.current?.close();
+    setSdImportConfirmation(null);
+    pending.resolve(decision === true);
+  };
+  const requestSdImportConfirmation = (file: File): Promise<boolean> => {
+    if (!sdImportActiveRef.current || sdImportPendingRef.current) return Promise.resolve(false);
+    const id = ++sdImportSequenceRef.current;
+    const confirmed = new Promise<boolean>((resolve) => { sdImportPendingRef.current = { id, resolve }; });
+    setSdImportConfirmation({ id, fileName: file.name });
+    return confirmed;
+  };
+  useLayoutEffect(() => {
+    sdImportActiveRef.current = true;
+    setSdImportConfirmation(null);
+    return () => {
+      sdImportActiveRef.current = false;
+      sdImportOwnerRef.current = { ...sdImportOwnerRef.current, generation: sdImportOwnerRef.current.generation + 1 };
+      const pending = sdImportPendingRef.current;
+      sdImportPendingRef.current = null;
+      pending?.resolve(false);
+    };
+  }, []);
+  useLayoutEffect(() => {
+    sdImportOwnerRef.current = { boardId: board.id, bridge: hostBridge, running, generation: sdImportOwnerRef.current.generation + 1 };
+    const pending = sdImportPendingRef.current;
+    if (pending) resolveSdImportConfirmation(pending.id, false);
+  }, [board.id, hostBridge, running]);
+  useEffect(() => {
+    if (!sdImportConfirmation) return;
+    const dialog = sdImportDialogRef.current;
+    try {
+      if (!dialog) throw new Error("confirmation_unavailable");
+      if (!dialog.open) dialog.showModal();
+    } catch {
+      resolveSdImportConfirmation(sdImportConfirmation.id, false);
+    }
+  }, [sdImportConfirmation]);
 
   useEffect(() => {
     const update = (event: Event) => {
@@ -510,8 +565,10 @@ export function SimulatorDevicePane({
   };
 
   const importSdImage = async (file: File | null) => {
-    if (!file || running || !hostBridge.importSdImage) return;
-    if (!window.confirm(t("sdImportConfirm"))) {
+    if (!file || running || sdBusy !== "idle" || !hostBridge.importSdImage) return;
+    const owner = { ...sdImportOwnerRef.current };
+    const confirmed = await requestSdImportConfirmation(file).catch(() => false);
+    if (confirmed !== true || !isSdImportCurrent(owner)) {
       if (sdImageInputRef.current) sdImageInputRef.current.value = "";
       return;
     }
@@ -519,15 +576,19 @@ export function SimulatorDevicePane({
     setSdMessage("");
     try {
       const bytes = new Uint8Array(await file.arrayBuffer());
-      await hostBridge.importSdImage(board.id, bytes);
+      if (!isSdImportCurrent(owner)) return;
+      await owner.bridge.importSdImage!(owner.boardId, bytes);
+      if (!isSdImportCurrent(owner)) return;
       await refreshSdDirectory(sdPath);
-      setSdMessage(t("sdStatusRestored"));
+      if (isSdImportCurrent(owner)) setSdMessage(t("sdStatusRestored"));
     } catch (e) {
       const msg = typeof e === "string" ? e : (e as Error).message ?? String(e);
-      setSdMessage(msg);
+      if (isSdImportCurrent(owner)) setSdMessage(msg);
     } finally {
-      setSdBusy("idle");
-      if (sdImageInputRef.current) sdImageInputRef.current.value = "";
+      if (sdImportActiveRef.current) {
+        setSdBusy((current) => current === "restore" ? "idle" : current);
+        if (sdImageInputRef.current) sdImageInputRef.current.value = "";
+      }
     }
   };
 
@@ -1132,6 +1193,27 @@ export function SimulatorDevicePane({
         </aside>
 
       </div>
+
+      {sdImportConfirmation && (
+        <dialog
+          key={sdImportConfirmation.id}
+          ref={sdImportDialogRef}
+          className="ide-confirm-dialog"
+          style={{ maxWidth: "min(28rem, calc(100vw - 2rem))", padding: "var(--pds-space-4)", border: "1px solid var(--pds-border-strong)", borderRadius: "var(--pds-radius-sm)", color: "var(--pds-ink)", background: "var(--pds-panel)" }}
+          aria-labelledby="sd-import-confirmation-title"
+          aria-describedby="sd-import-confirmation-description"
+          onCancel={(event) => { event.preventDefault(); resolveSdImportConfirmation(sdImportConfirmation.id, false); }}
+          onClose={() => resolveSdImportConfirmation(sdImportConfirmation.id, false)}
+        >
+          <h2 id="sd-import-confirmation-title" className="pds-section-title">{t("sdButtonImportBackup")}</h2>
+          <p id="sd-import-confirmation-description">{t("sdImportConfirm")}</p>
+          <p>{sdImportConfirmation.fileName}</p>
+          <div style={{ display: "flex", flexWrap: "wrap", justifyContent: "flex-end", gap: "var(--pds-space-2)", marginTop: "var(--pds-space-4)" }}>
+            <button type="button" className="pds-btn" autoFocus onClick={() => resolveSdImportConfirmation(sdImportConfirmation.id, false)}>{t("sdButtonCancelImport")}</button>
+            <button type="button" className="pds-btn pds-btn--primary" onClick={() => resolveSdImportConfirmation(sdImportConfirmation.id, true)}>{t("sdButtonImportBackup")}</button>
+          </div>
+        </dialog>
+      )}
 
       <footer className="pds-statusbar ide-statusbar">
         <span className="pds-statusbar__item">
