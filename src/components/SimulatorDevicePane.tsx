@@ -84,6 +84,7 @@ export function SimulatorDevicePane({
   const [sdEntries, setSdEntries] = useState<SimulatorSdEntry[]>([]);
   const [sdBusy, setSdBusy] = useState<SdBusyState>("idle");
   const [sdMessage, setSdMessage] = useState("");
+  const [pendingSdImage, setPendingSdImage] = useState<File | null>(null);
   const [newFolderName, setNewFolderName] = useState("");
   const serialConsoleRef = useRef<HTMLDivElement | null>(null);
   const logEndRef = useRef<HTMLDivElement | null>(null);
@@ -98,6 +99,12 @@ export function SimulatorDevicePane({
   const statusText = status.kind === "message" ? status.text : t(status.key);
   const statusLabel = status.kind === "translation" && status.key === "statusRuntimeUnavailable" ? "NA" : statusText;
   const hostBridge = resolvedHostBridge;
+  const sdImportOwner = useRef({ boardId: board.id, hostBridge, running, startPending });
+  if (sdImportOwner.current.boardId !== board.id || sdImportOwner.current.hostBridge !== hostBridge
+      || sdImportOwner.current.running !== running || sdImportOwner.current.startPending !== startPending) {
+    sdImportOwner.current = { boardId: board.id, hostBridge, running, startPending };
+  }
+  const sdImportPending = useRef(false);
   const browserSdAvailable = sdRoot.includes("Browser sandbox");
   const browserSdTransferAvailable = browserSdAvailable
     && typeof hostBridge.exportSdImage === "function"
@@ -110,6 +117,12 @@ export function SimulatorDevicePane({
   const deviceStageClassName = panelDisplayScale > 0
     ? "ide-device-stage ide-device-stage--scroll-scale"
     : "ide-device-stage";
+
+  useEffect(() => {
+    setPendingSdImage(null);
+    if (sdImageInputRef.current) sdImageInputRef.current.value = "";
+    return () => { sdImportOwner.current = { ...sdImportOwner.current }; };
+  }, [board.id, hostBridge, running, startPending]);
 
   useEffect(() => {
     const update = (event: Event) => {
@@ -269,7 +282,7 @@ export function SimulatorDevicePane({
   }, [logLines]);
 
   const quickStartSim = async () => {
-    if (!launchAvailable || startPending) {
+    if (!launchAvailable || startPending || sdImportPending.current) {
       if (!launchAvailable) {
         setStatus({ kind: "translation", key: "statusRuntimeUnavailable" });
       }
@@ -300,7 +313,7 @@ export function SimulatorDevicePane({
   };
 
   const startSim = async () => {
-    if (startPending) return;
+    if (startPending || sdImportPending.current) return;
     setError(null);
     setStartPending(true);
     try {
@@ -352,7 +365,7 @@ export function SimulatorDevicePane({
   };
 
   const handleBoardChange = (nextBoardId: string) => {
-    if (startPending || nextBoardId === selectedBoardId) return;
+    if (startPending || sdImportPending.current || nextBoardId === selectedBoardId) return;
     const nextBoard = getSimulatorBoard(nextBoardId);
     const wasRunning = running;
     setSelectedBoardId(nextBoard.id);
@@ -510,22 +523,25 @@ export function SimulatorDevicePane({
   };
 
   const importSdImage = async (file: File | null) => {
-    if (!file || running || !hostBridge.importSdImage) return;
-    if (!window.confirm(t("sdImportConfirm"))) {
-      if (sdImageInputRef.current) sdImageInputRef.current.value = "";
-      return;
-    }
+    if (!file || running || startPending || sdImportPending.current || !hostBridge.importSdImage) return;
+    const owner = sdImportOwner.current;
+    if (owner.boardId !== board.id || owner.hostBridge !== hostBridge || owner.running || owner.startPending) return;
+    sdImportPending.current = true;
+    setPendingSdImage(null);
     setSdBusy("restore");
     setSdMessage("");
     try {
       const bytes = new Uint8Array(await file.arrayBuffer());
+      if (sdImportOwner.current !== owner) return;
       await hostBridge.importSdImage(board.id, bytes);
+      if (sdImportOwner.current !== owner) return;
       await refreshSdDirectory(sdPath);
       setSdMessage(t("sdStatusRestored"));
     } catch (e) {
       const msg = typeof e === "string" ? e : (e as Error).message ?? String(e);
       setSdMessage(msg);
     } finally {
+      sdImportPending.current = false;
       setSdBusy("idle");
       if (sdImageInputRef.current) sdImageInputRef.current.value = "";
     }
@@ -720,7 +736,7 @@ export function SimulatorDevicePane({
               name="simulatorBoard"
               aria-label="Board"
               value={selectedBoardId}
-              disabled={startPending}
+              disabled={startPending || sdBusy === "restore"}
               onChange={(event) => handleBoardChange(event.currentTarget.value)}
             >
               {SIMULATOR_BOARDS.map((candidate) => (
@@ -747,7 +763,7 @@ export function SimulatorDevicePane({
                 )) : <option value="">{t("firmwareUnavailable")}</option>}
               </select>
             ) : (
-              <button type="button" className="pds-btn ide-toolbar-firmware-button" disabled={running || startPending} onClick={startSim}>
+              <button type="button" className="pds-btn ide-toolbar-firmware-button" disabled={running || startPending || sdBusy === "restore"} onClick={startSim}>
                 {t("buttonChooseFirmware")}
               </button>
             )}
@@ -755,7 +771,7 @@ export function SimulatorDevicePane({
         </div>
         <div className="ide-titlebar__actions" aria-label={t("runControlsAria")}>
           {!running ? (
-            <button className="pds-btn pds-btn--primary" disabled={!launchAvailable || startPending} onClick={quickStartSim}>
+            <button className="pds-btn pds-btn--primary" disabled={!launchAvailable || startPending || sdBusy === "restore"} onClick={quickStartSim}>
               {t("buttonQuickLaunch")}
             </button>
           ) : (
@@ -1000,8 +1016,23 @@ export function SimulatorDevicePane({
                     className="ide-sdcard__file-input"
                     type="file"
                     accept=".img,application/octet-stream"
-                    onChange={(event) => void importSdImage(event.currentTarget.files?.[0] ?? null)}
+                    onChange={(event) => setPendingSdImage(event.currentTarget.files?.[0] ?? null)}
                   />
+                  {pendingSdImage && !running && !startPending && (
+                    <div role="group" aria-label={t("sdButtonImportBackup")}>
+                      <p className="ide-inspector__hint">{t("sdImportConfirm")}</p>
+                      <p className="ide-inspector__hint">{pendingSdImage.name}</p>
+                      <div className="ide-sdcard__actions">
+                        <button type="button" className="pds-btn ide-sdcard__action"
+                          onClick={() => void importSdImage(pendingSdImage)}>{t("sdButtonImportBackup")}</button>
+                        <button type="button" className="pds-btn pds-btn--ghost ide-sdcard__action"
+                          onClick={() => {
+                            setPendingSdImage(null);
+                            if (sdImageInputRef.current) sdImageInputRef.current.value = "";
+                          }}>{t("sdButtonCancelImport")}</button>
+                      </div>
+                    </div>
+                  )}
                 </div>
               )}
               <div className="ide-sdcard__actions">
