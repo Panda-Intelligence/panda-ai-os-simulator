@@ -87,7 +87,28 @@ pub(crate) fn schema_v2_manifest(authoring: &Value) -> Result<Value> {
                 .collect()
         })
         .unwrap_or_default();
-    entitlements.sort();
+    if !entitlements.is_empty() {
+        let registry_path = repo_root_path()?
+            .join("apps/toolchain/schema/panda-entitlements.generated.schema.json");
+        let registry: Value =
+            serde_json::from_str(&fs::read_to_string(&registry_path).with_context(|| {
+                format!("reading entitlement registry {}", registry_path.display())
+            })?)?;
+        let order = registry["$defs"]["publicEntitlement"]["enum"]
+            .as_array()
+            .ok_or_else(|| anyhow!("toolchain public entitlement registry has no ordered enum"))?;
+        for token in &entitlements {
+            if !order.iter().any(|entry| entry.as_str() == Some(token)) {
+                return Err(anyhow!("unknown enabled public entitlement '{}'", token));
+            }
+        }
+        entitlements.sort_by_key(|token| {
+            order
+                .iter()
+                .position(|entry| entry.as_str() == Some(token))
+                .unwrap()
+        });
+    }
     let mut manifest = Map::new();
     manifest.insert("schemaVersion".into(), json!(2));
     manifest.insert("id".into(), json!(text("id")?));
@@ -296,6 +317,35 @@ mod tests {
     }
 
     #[test]
+    fn v2_manifest_orders_multiple_capabilities_by_the_toolchain_registry() {
+        let mut authoring = official_buzzer_memory();
+        authoring["capabilities"]["storage"] = json!(true);
+        let manifest = schema_v2_manifest(&authoring).unwrap();
+        assert_eq!(manifest["entitlements"], json!(["storage", "buzzer"]));
+        authoring["capabilities"]["unknown"] = json!(true);
+        assert!(schema_v2_manifest(&authoring).is_err());
+    }
+
+    #[test]
+    fn v2_manifest_filters_disabled_capabilities_and_rejects_unknown_enabled_tokens() {
+        let mut authoring = official_buzzer_memory();
+        authoring["capabilities"] = json!({
+            "reading-stats": true, "payment": true, "network": true,
+            "storage": true, "buzzer": true, "unknown": false
+        });
+        let manifest = schema_v2_manifest(&authoring).unwrap();
+        assert_eq!(
+            manifest["entitlements"],
+            json!(["storage", "network", "buzzer", "payment", "reading-stats"])
+        );
+        authoring["capabilities"] = json!({"unknown": true});
+        assert!(schema_v2_manifest(&authoring)
+            .unwrap_err()
+            .to_string()
+            .contains("unknown enabled public entitlement"));
+    }
+
+    #[test]
     fn v2_manifest_passes_through_and_rejects_incomplete_input() {
         let v2 = json!({"schemaVersion": 2, "id": "x"});
         assert_eq!(schema_v2_manifest(&v2).unwrap(), v2);
@@ -364,7 +414,7 @@ mod tests {
             &fs::read_to_string(sd.join(format!("PandaApps/{id}/content/manifest.json"))).unwrap(),
         )
         .unwrap();
-        assert_eq!(installed["entitlements"], json!(["buzzer"]));
+        assert_eq!(installed["entitlements"], json!(["storage", "buzzer"]));
         assert_eq!(installed["budgets"]["maxRenderHz"], 10);
         assert!(sd.join(format!("PandaApps/{id}/package.pap")).exists());
         fs::remove_dir_all(tmp).unwrap();
