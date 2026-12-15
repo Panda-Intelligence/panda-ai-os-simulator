@@ -1,7 +1,9 @@
-import { useEffect, useRef, useCallback, type CSSProperties, type PointerEvent as ReactPointerEvent } from "react";
+import { useEffect, useRef, useCallback, type CSSProperties, type PointerEvent as ReactPointerEvent, type ReactNode } from "react";
 import type { SimulatorFramebufferEvent, SimulatorHostBridge } from "../simulatorBridge";
 import { getSimulatorBoardVisual, type SimulatorBoard } from "../boards";
+import { boardSupportsTouch, localizeHardwareKeyLabel } from "../boardInputHints";
 import { getPhysicalControls } from "../boardPhysicalControls";
+import type { SimulatorLocale } from "../i18n";
 import { PhysicalDeviceKey } from "./PhysicalDeviceKey";
 import { snappedPanelCssSize } from "../panelScale";
 
@@ -71,6 +73,9 @@ type PanelCanvasProps = {
   hostBridge: Pick<SimulatorHostBridge, "injectButton" | "injectTouch" | "subscribeFramebuffer">;
   board: SimulatorBoard;
   displayScale: 0 | 1 | 2;
+  locale?: SimulatorLocale;
+  screenOverlay?: ReactNode;
+  onFrameRendered?: () => void;
   onReset?: () => void;
 };
 
@@ -85,9 +90,21 @@ type PanelShellStyle = CSSProperties & {
   "--panel-shell-height"?: string;
 };
 
-export function PanelCanvas({ ariaLabel, hostBridge, board, displayScale, onReset }: PanelCanvasProps) {
+export function PanelCanvas({
+  ariaLabel,
+  hostBridge,
+  board,
+  displayScale,
+  locale = "en",
+  screenOverlay,
+  onFrameRendered,
+  onReset,
+}: PanelCanvasProps) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const trackingRef = useRef(new Map<number, { fingerId: number; x: number; y: number }>());
+  const onFrameRenderedRef = useRef(onFrameRendered);
+  onFrameRenderedRef.current = onFrameRendered;
+  const touchEnabled = boardSupportsTouch(board);
   const visual = getSimulatorBoardVisual(board.id);
   const isLandscape = board.outputWidth > board.outputHeight;
   const physicalWidth = visual.physicalSizeMm
@@ -192,6 +209,7 @@ export function PanelCanvas({ ariaLabel, hostBridge, board, displayScale, onRese
         board.outputHeight,
       );
       ctx.putImageData(image, 0, 0);
+      onFrameRenderedRef.current?.();
     };
 
     (async () => {
@@ -288,6 +306,7 @@ export function PanelCanvas({ ariaLabel, hostBridge, board, displayScale, onRese
   );
 
   const onPointerDown = (e: ReactPointerEvent<HTMLCanvasElement>) => {
+    if (!touchEnabled) return;
     if (trackingRef.current.has(e.pointerId) || trackingRef.current.size >= MAX_TOUCHES) return;
     const xy = eventToPanelXY(e);
     if (!xy) return;
@@ -349,25 +368,35 @@ export function PanelCanvas({ ariaLabel, hostBridge, board, displayScale, onRese
           ref={canvasRef}
           width={board.outputWidth}
           height={board.outputHeight}
-          className="panel-canvas"
+          className={touchEnabled ? "panel-canvas" : "panel-canvas panel-canvas--no-touch"}
           onPointerDown={onPointerDown}
           onPointerMove={onPointerMove}
           onPointerUp={endPointer}
           onPointerCancel={endPointer}
         />
+        {screenOverlay}
       </div>
       <div className="panel-physical-keys" aria-label="Physical device keys">
         {calibratedControls ? calibratedControls.map(control => (
           <PhysicalDeviceKey key={`${board.id}:${control.name}`} control={control}
             injectButton={hostBridge.injectButton} onReset={onReset}/>
-        )) : physicalControls.map((control, index) => (
+        )) : physicalControls.map((control, index) => {
+          const localizedLabel = localizeHardwareKeyLabel(control.label, locale);
+          const keyCount = physicalControls.length;
+          const topPercent = keyCount <= 1
+            ? 42
+            : keyCount <= 3
+              ? 26 + index * 14
+              : 14 + (index * 70) / Math.max(1, keyCount - 1);
+          const shortcutHint = `${localizedLabel} (${index + 1})`;
+          return (
           <button
             key={control.key}
             type="button"
             className={control.reset ? "panel-physical-key panel-physical-key--reset" : "panel-physical-key"}
-            style={{ "--panel-key-index": index } as CSSProperties}
-            aria-label={control.label}
-            title={control.label}
+            style={{ "--panel-key-index": index, top: `${topPercent.toFixed(1)}%` } as CSSProperties}
+            aria-label={localizedLabel}
+            title={shortcutHint}
             disabled={control.reset && !onReset}
             onPointerDown={(event) => {
               event.preventDefault();
@@ -395,9 +424,10 @@ export function PanelCanvas({ ariaLabel, hostBridge, board, displayScale, onRese
               }
             }}
           >
-            <span className="panel-physical-key__label">{control.label}</span>
+            <span className="panel-physical-key__label">{localizedLabel}</span>
           </button>
-        ))}
+          );
+        })}
       </div>
       {visual.ports?.length ? (
         <div className="panel-edge-ports" aria-hidden="true">

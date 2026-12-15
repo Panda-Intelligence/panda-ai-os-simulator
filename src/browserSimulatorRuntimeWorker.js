@@ -192,7 +192,9 @@ async function startRuntime(command) {
     const firmwareUrl = command.firmwarePath || (boardArtifacts && boardArtifacts.bin) || manifest.firmwareArtifact;
     const kernelUrl = (boardArtifacts && boardArtifacts.kernel) || manifest.qemuKernel;
     const symbolsUrl = (boardArtifacts && boardArtifacts.symbols) || manifest.qemuSymbols;
+    emitProgress("boot", "fetching_firmware", 12);
     const firmware = await fetchFirmware(firmwareUrl);
+    emitProgress("boot", "fetching_runtime", 32);
     const kernel = await fetchKernel(kernelUrl);
     const symbols = await fetchSymbols(symbolsUrl);
     const bootloader = await fetchBootloader(boardArtifacts?.bootloader || manifest.qemuBootloader);
@@ -201,13 +203,16 @@ async function startRuntime(command) {
     const flashImage = buildFlashImage({ bootloader, partitionTable, otaData, firmware });
     const rom = await fetchRom(manifest.qemuRom);
     const clockArgs = romClockLoaderArgs(rom.bytes);
+    emitProgress("boot", "mounting_sd", 55);
     const sdImage = await loadEditableSdCard(manifest, lastBoardId);
     if (sdImage?.templateConflict) {
       throw new Error("browser_sd_card_template_conflict");
     }
     await prepareSimulatedLocationImage(sdImage, withFatFileSystem, writeFatFile);
+    emitProgress("boot", "starting_qemu", 75);
     qemuInstance = await loadQemuModule(manifest, firmware, kernel, symbols, bootloader, partitionTable, otaData, flashImage, rom, sdImage);
     startQemuMain(qemuInstance, kernel.path, flashImage.path, sdImage?.path ?? null, clockArgs);
+    emitProgress("boot", "waiting_frame", 90);
     running = true;
     log("[browser-qemu] simulated location: London (Europe/London); no host geolocation requested");
     log(`[browser-qemu] qemu-wasm runtime loaded for board=${lastBoardId}`);
@@ -649,8 +654,35 @@ async function readStoredSdCardForTemplate(boardId, artifactUrls) {
   return legacy ? { storageKey: stableKey, value: legacy } : null;
 }
 
+function emitProgress(scope, stage, percent = null, loadedBytes, totalBytes) {
+  postMessage({
+    type: "progress",
+    payload: {
+      scope,
+      stage,
+      percent: typeof percent === "number" && Number.isFinite(percent) ? Math.max(0, Math.min(100, Math.round(percent))) : null,
+      ...(typeof loadedBytes === "number" ? { loadedBytes } : {}),
+      ...(typeof totalBytes === "number" ? { totalBytes } : {}),
+    },
+  });
+}
+
 async function fetchSdImageArtifacts(urls) {
-  const chunks = await Promise.all(urls.map((url) => fetchBinaryArtifact(url, "SD image artifact")));
+  const partLoaded = urls.map(() => 0);
+  const partTotals = urls.map(() => 0);
+  emitProgress("sd", "downloading", 0, 0, 0);
+  const chunks = await Promise.all(
+    urls.map((url, index) =>
+      fetchBinaryArtifact(url, "SD image artifact", (loaded, total) => {
+        partLoaded[index] = loaded;
+        if (total > 0) partTotals[index] = total;
+        const loadedSum = partLoaded.reduce((acc, value) => acc + value, 0);
+        const totalSum = partTotals.reduce((acc, value) => acc + value, 0);
+        const pct = totalSum > 0 ? Math.min(70, (loadedSum / totalSum) * 70) : null;
+        emitProgress("sd", "downloading", pct, loadedSum, totalSum > 0 ? totalSum : undefined);
+      }),
+    ),
+  );
   const totalBytes = chunks.reduce((total, chunk) => total + chunk.byteLength, 0);
   const artifactBytes = new Uint8Array(totalBytes);
   let offset = 0;
@@ -658,6 +690,7 @@ async function fetchSdImageArtifacts(urls) {
     artifactBytes.set(chunk, offset);
     offset += chunk.byteLength;
   }
+  emitProgress("sd", "downloading", 70, totalBytes, totalBytes);
   return artifactBytes;
 }
 
@@ -686,13 +719,22 @@ async function decodeSdImageArtifact(url, bytes) {
         });
       const stream = input.pipeThrough(new DecompressionStream("gzip"));
       reader=stream.getReader();const chunks=[];let total=0;
+      let lastReportAt = 0;
+      emitProgress("sd", "decompressing", 72, 0, limit);
       while(true) {
         const {value,done}=await reader.read();if(done)break;
         total+=value.byteLength;
         if(total>limit){await reader.cancel();throw new Error("browser_sd_card_decoded_size_exceeded");}
         chunks.push(value);
+        const now = Date.now();
+        if (now - lastReportAt >= 180) {
+          lastReportAt = now;
+          const pct = 72 + Math.min(26, (total / limit) * 26);
+          emitProgress("sd", "decompressing", pct, total, limit);
+        }
       }
       if(runtimeManifest?.qemuSdRawBytes && total!==runtimeManifest.qemuSdRawBytes)throw new Error("browser_sd_card_decoded_size_mismatch");
+      emitProgress("sd", "reading", 99, total, limit);
       const result=new Uint8Array(total);let offset=0;
       for(const chunk of chunks){result.set(chunk,offset);offset+=chunk.length;}
       return result;
@@ -757,12 +799,43 @@ async function fetchOtaData(otaDataUrl) {
   };
 }
 
-async function fetchBinaryArtifact(url, label) {
+async function fetchBinaryArtifact(url, label, onProgress) {
   const response = await fetch(url, { cache: "no-store" });
   if (!response.ok) {
     throw new Error(`${label} fetch failed: ${response.status}`);
   }
-  return new Uint8Array(await response.arrayBuffer());
+  if (!onProgress || !response.body || typeof response.body.getReader !== "function") {
+    const bytes = new Uint8Array(await response.arrayBuffer());
+    onProgress?.(bytes.byteLength, bytes.byteLength);
+    return bytes;
+  }
+  const contentLengthHeader = response.headers?.get?.("content-length");
+  const totalBytes = contentLengthHeader ? Number(contentLengthHeader) : 0;
+  const reader = response.body.getReader();
+  const chunks = [];
+  let loaded = 0;
+  let lastEmitAt = 0;
+  while (true) {
+    const { value, done } = await reader.read();
+    if (done) break;
+    if (value) {
+      chunks.push(value);
+      loaded += value.byteLength;
+      const now = Date.now();
+      if (now - lastEmitAt >= 150) {
+        lastEmitAt = now;
+        onProgress(loaded, Number.isFinite(totalBytes) && totalBytes > 0 ? totalBytes : 0);
+      }
+    }
+  }
+  onProgress(loaded, Number.isFinite(totalBytes) && totalBytes > 0 ? totalBytes : loaded);
+  const result = new Uint8Array(loaded);
+  let offset = 0;
+  for (const chunk of chunks) {
+    result.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return result;
 }
 
 function startSdCardPersistence() {
