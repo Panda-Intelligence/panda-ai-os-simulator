@@ -57,6 +57,14 @@ export type SimulatorFirmwareOption = {
   sourceLabel?: string;
 };
 
+export type SimulatorProgressEvent = {
+  scope: "sd" | "boot";
+  stage: string;
+  percent: number | null;
+  loadedBytes?: number;
+  totalBytes?: number;
+};
+
 export type SimulatorHostBridge = {
   chooseFirmware(boardId: string, filterName: string): Promise<string | undefined>;
   listFirmwareOptions?: (boardId: string) => Promise<SimulatorFirmwareOption[]>;
@@ -79,4 +87,5 @@ export type SimulatorHostBridge = {
   subscribeSimulatorError(handler: (payload: string) => void): Promise<SimulatorUnlisten>;
   subscribeFramebuffer(handler: (payload: SimulatorFramebufferEvent) => void): Promise<SimulatorUnlisten>;
   subscribePeripheralControl(handler: (payload: number[]) => void): Promise<SimulatorUnlisten>;
+  subscribeProgress?: (handler: (payload: SimulatorProgressEvent) => void) => Promise<SimulatorUnlisten>;
 };

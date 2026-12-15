@@ -2,6 +2,7 @@ import type {
   SimulatorFramebufferEvent,
   SimulatorFirmwareOption,
   SimulatorHostLocation,
+  SimulatorProgressEvent,
   SimulatorSdDirectory,
   SimulatorSdEntry,
   SimulatorSdFile,
@@ -74,13 +75,15 @@ export type BrowserSimulatorRuntimeEvent =
   | { type: "serialLog"; payload: string }
   | { type: "simulatorError"; payload: string }
   | { type: "framebuffer"; payload: SimulatorFramebufferEvent }
-  | { type: "peripheralControl"; payload: number[] };
+  | { type: "peripheralControl"; payload: number[] }
+  | { type: "progress"; payload: SimulatorProgressEvent };
 
 type RuntimeEventMap = {
   serialLog: string;
   simulatorError: string;
   framebuffer: SimulatorFramebufferEvent;
   peripheralControl: number[];
+  progress: SimulatorProgressEvent;
 };
 
 type RuntimeEventHandler<K extends keyof RuntimeEventMap> = (payload: RuntimeEventMap[K]) => void;
@@ -430,7 +433,7 @@ class WorkerBrowserSimulatorRuntimeAdapter implements BrowserSimulatorRuntimeAda
       this.worker.addEventListener("error", this.handleWorkerError);
       this.emit({
         type: "serialLog",
-        payload: `[browser] WASM runtime worker connected: ${this.manifest.workerScript}`,
+        payload: "[browser] browser simulator worker connected",
       });
       return this.worker;
     } catch (error) {
@@ -449,7 +452,7 @@ class WorkerBrowserSimulatorRuntimeAdapter implements BrowserSimulatorRuntimeAda
 
     switch (runtimeEvent.type) {
       case "ready":
-        this.emit({ type: "serialLog", payload: `[browser] WASM runtime ready: ${runtimeEvent.manifest.status}` });
+        this.emit({ type: "serialLog", payload: `[browser] WASM runtime ready (${runtimeEvent.manifest.status})` });
         return;
       case "result":
         this.resolvePendingResult(runtimeEvent);
@@ -465,6 +468,9 @@ class WorkerBrowserSimulatorRuntimeAdapter implements BrowserSimulatorRuntimeAda
         return;
       case "peripheralControl":
         this.emit({ type: "peripheralControl", payload: runtimeEvent.payload });
+        return;
+      case "progress":
+        this.emit({ type: "progress", payload: runtimeEvent.payload });
         return;
       default:
         return;
@@ -533,6 +539,7 @@ export class BrowserSimulatorRuntimeHost {
   private readonly simulatorErrorHandlers = new Set<RuntimeEventHandler<"simulatorError">>();
   private readonly framebufferHandlers = new Set<RuntimeEventHandler<"framebuffer">>();
   private readonly peripheralControlHandlers = new Set<RuntimeEventHandler<"peripheralControl">>();
+  private readonly progressHandlers = new Set<RuntimeEventHandler<"progress">>();
   private startupLogged = false;
 
   constructor(manifestUrl = DEFAULT_MANIFEST_URL) {
@@ -669,6 +676,13 @@ export class BrowserSimulatorRuntimeHost {
     };
   }
 
+  async subscribeProgress(handler: RuntimeEventHandler<"progress">): Promise<SimulatorUnlisten> {
+    this.progressHandlers.add(handler);
+    return () => {
+      this.progressHandlers.delete(handler);
+    };
+  }
+
   async runtimeManifest(): Promise<BrowserSimulatorRuntimeManifest> {
     if (!this.manifestPromise) {
       this.manifestPromise = this.loadRuntimeManifest();
@@ -717,7 +731,7 @@ export class BrowserSimulatorRuntimeHost {
       if (manifest.kind === "wasm-worker" && manifest.workerScript) {
         this.emitRuntimeEvent({
           type: "serialLog",
-          payload: `[browser] WASM runtime manifest discovered: ${manifest.workerScript}`,
+          payload: "[browser] WASM runtime manifest loaded",
         });
         return;
       }
@@ -747,6 +761,11 @@ export class BrowserSimulatorRuntimeHost {
         return;
       case "peripheralControl":
         for (const handler of this.peripheralControlHandlers) {
+          handler(event.payload);
+        }
+        return;
+      case "progress":
+        for (const handler of this.progressHandlers) {
           handler(event.payload);
         }
         return;
@@ -1091,6 +1110,8 @@ function isBrowserSimulatorRuntimeEvent(payload: unknown): payload is BrowserSim
       return Boolean(record.payload && typeof record.payload === "object");
     case "peripheralControl":
       return isPeripheralControlPayload(record.payload);
+    case "progress":
+      return isProgressPayload(record.payload);
     default:
       return false;
   }
@@ -1100,4 +1121,12 @@ function isPeripheralControlPayload(payload: unknown): payload is number[] {
   return Array.isArray(payload)
     && payload.length <= PERIPHERAL_CONTROL_MAX_PAYLOAD
     && payload.every((byte) => Number.isInteger(byte) && byte >= 0 && byte <= 0xff);
+}
+
+function isProgressPayload(payload: unknown): payload is SimulatorProgressEvent {
+  if (!payload || typeof payload !== "object") return false;
+  const record = payload as Record<string, unknown>;
+  return (record.scope === "sd" || record.scope === "boot")
+    && typeof record.stage === "string"
+    && (record.percent === null || (typeof record.percent === "number" && Number.isFinite(record.percent)));
 }

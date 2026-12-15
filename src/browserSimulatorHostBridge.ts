@@ -68,4 +68,7 @@ export const browserSimulatorHostBridge: SimulatorHostBridge = {
   async subscribePeripheralControl(handler) {
     return browserSimulatorRuntimeHost.subscribePeripheralControl(handler);
   },
+  async subscribeProgress(handler) {
+    return browserSimulatorRuntimeHost.subscribeProgress(handler);
+  },
 };
