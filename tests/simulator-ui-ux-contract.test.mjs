@@ -204,3 +204,22 @@ test("SD base template cache downloads once across board switches and returns is
   assert.equal(networkFetches, 1, "second board switch must hit in-memory SD template cache");
   assert.equal(second[0], raw[0], "cached base SD template must not be mutated by per-board edits");
 });
+
+test("serial chunk normalizer strips CRLF and trailing newlines so guest logs stay single-spaced", () => {
+  assert.deepEqual(serialFilter.normalizeSerialChunk("UIREFRESH activity=Dashboard mode=full\r\n"), [
+    "UIREFRESH activity=Dashboard mode=full",
+  ]);
+  assert.deepEqual(serialFilter.normalizeSerialChunk("line1\r\nline2\r\n"), ["line1", "line2"]);
+  assert.deepEqual(serialFilter.normalizeSerialChunk("[browser] simulator UI loaded"), [
+    "[browser] simulator UI loaded",
+  ]);
+  assert.deepEqual(serialFilter.normalizeSerialChunk("\r\n"), []);
+});
+
+test("simulated location popover copy truthfully distinguishes location preset from guest UTC clock timezone", () => {
+  const enNote = i18n.simulatorT("en", "simulatedLocationPresetNote");
+  assert.match(enNote, /UTC/);
+  assert.doesNotMatch(enNote, /used for guest weather and clock/i);
+  const pane = readFileSync(resolve(root, "src/components/SimulatorDevicePane.tsx"), "utf8");
+  assert.match(pane, /const sdLockedBySession = running \|\| startPending/);
+});

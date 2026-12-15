@@ -17,6 +17,15 @@ export function isVerboseHardwareTraceLine(line: string): boolean {
   return VERBOSE_TRACE_PATTERNS.some((pattern) => pattern.test(line));
 }
 
+export function normalizeSerialChunk(payload: string): string[] {
+  const normalized = payload.replace(/\r\n/g, "\n").replace(/\r/g, "\n");
+  const trimmed = normalized.endsWith("\n") ? normalized.slice(0, -1) : normalized;
+  if (trimmed.length === 0) {
+    return [];
+  }
+  return trimmed.split("\n");
+}
+
 export type FilteredSerialLog = {
   visibleLines: string[];
   hiddenCount: number;

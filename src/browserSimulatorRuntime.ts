@@ -433,7 +433,7 @@ class WorkerBrowserSimulatorRuntimeAdapter implements BrowserSimulatorRuntimeAda
       this.worker.addEventListener("error", this.handleWorkerError);
       this.emit({
         type: "serialLog",
-        payload: `[browser] WASM runtime worker connected: ${this.manifest.workerScript}`,
+        payload: "[browser] browser simulator worker connected",
       });
       return this.worker;
     } catch (error) {
@@ -452,7 +452,7 @@ class WorkerBrowserSimulatorRuntimeAdapter implements BrowserSimulatorRuntimeAda
 
     switch (runtimeEvent.type) {
       case "ready":
-        this.emit({ type: "serialLog", payload: `[browser] WASM runtime ready: ${runtimeEvent.manifest.status}` });
+        this.emit({ type: "serialLog", payload: `[browser] WASM runtime ready (${runtimeEvent.manifest.status})` });
         return;
       case "result":
         this.resolvePendingResult(runtimeEvent);
@@ -731,7 +731,7 @@ export class BrowserSimulatorRuntimeHost {
       if (manifest.kind === "wasm-worker" && manifest.workerScript) {
         this.emitRuntimeEvent({
           type: "serialLog",
-          payload: `[browser] WASM runtime manifest discovered: ${manifest.workerScript}`,
+          payload: "[browser] WASM runtime manifest loaded",
         });
         return;
       }

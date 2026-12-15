@@ -31,7 +31,7 @@ import {
   SimulatorTranslationKey,
   SUPPORTED_SIMULATOR_LOCALES,
 } from "../i18n";
-import { filterSerialLogLines } from "../serialFilter";
+import { filterSerialLogLines, normalizeSerialChunk } from "../serialFilter";
 import {
   detectFirmwareProfile,
   formatFirmwareOptionLabel,
@@ -94,6 +94,8 @@ export function SimulatorDevicePane({
   const [panelOpen, setPanelOpen] = useState(true);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [locationPopoverOpen, setLocationPopoverOpen] = useState(false);
+  const [mobileLocationOpen, setMobileLocationOpen] = useState(false);
+  const [isPanningStage, setIsPanningStage] = useState(false);
   const [panelDisplayMode, setPanelDisplayMode] = useState<PanelDisplayMode>("fit");
   const [firmwareName, setFirmwareName] = useState<string | null>(null);
   const [firmwareOptions, setFirmwareOptions] = useState<SimulatorFirmwareOption[]>([]);
@@ -109,6 +111,7 @@ export function SimulatorDevicePane({
   const [pendingSdImage, setPendingSdImage] = useState<File | null>(null);
   const [newFolderName, setNewFolderName] = useState("");
   const deviceStageRef = useRef<HTMLDivElement | null>(null);
+  const stagePanRef = useRef<{ pointerId: number; startX: number; startY: number; scrollLeft: number; scrollTop: number } | null>(null);
   const locationControlRef = useRef<HTMLDivElement | null>(null);
   const serialConsoleRef = useRef<HTMLDivElement | null>(null);
   const logEndRef = useRef<HTMLDivElement | null>(null);
@@ -122,6 +125,7 @@ export function SimulatorDevicePane({
   const pressedPointerButtonsRef = useRef<Set<number>>(new Set());
   const t = useCallback((key: SimulatorTranslationKey) => simulatorT(locale, key), [locale]);
   const isBooting = startPending || (running && !hasRenderedFrame);
+  const sdLockedBySession = running || startPending;
 
   const effectiveStatus: StatusState = startPending
     ? { kind: "translation", key: "statusBooting", raw: "booting" }
@@ -164,8 +168,14 @@ export function SimulatorDevicePane({
   const launchAvailable =
     !firmwareCatalogAvailable || matchingFirmware.some((option) => option.path === selectedFirmwarePath);
   const panelDisplayScale = panelDisplayMode === "1x" ? 1 : panelDisplayMode === "2x" ? 2 : 0;
-  const deviceStageClassName =
-    panelDisplayScale > 0 ? "ide-device-stage ide-device-stage--scroll-scale" : "ide-device-stage";
+  const deviceStageClassName = [
+    "ide-device-stage",
+    panelDisplayScale > 0 ? "ide-device-stage--scroll-scale" : "",
+    panelDisplayScale > 0 && !running ? "ide-device-stage--pannable" : "",
+    isPanningStage ? "ide-device-stage--panning" : "",
+  ]
+    .filter(Boolean)
+    .join(" ");
 
   const filteredSerial = useMemo(
     () => filterSerialLogLines(logLines, verboseSerial),
@@ -304,8 +314,9 @@ export function SimulatorDevicePane({
     (async () => {
       try {
         const nextSerialUnlisten = await hostBridge.subscribeSerialLog((payload) => {
+          const incoming = normalizeSerialChunk(payload);
+          if (incoming.length === 0) return;
           setLogLines((prev) => {
-            const incoming = payload.split("\n");
             const next = [...prev, ...incoming];
             if (next.length > MAX_LOG_LINES) {
               const sticky = next.filter((line) => STICKY_LOG_PREFIXES.some((prefix) => line.startsWith(prefix)));
@@ -670,18 +681,18 @@ export function SimulatorDevicePane({
   };
 
   const openSdDirectory = (path: string) => {
-    if (running) return;
+    if (sdLockedBySession) return;
     void refreshSdDirectory(path);
   };
 
   const openSdParent = () => {
-    if (sdPath === "/" || running) return;
+    if (sdPath === "/" || sdLockedBySession) return;
     const parent = sdPath.slice(0, sdPath.lastIndexOf("/")) || "/";
     void refreshSdDirectory(parent);
   };
 
   const importSdFiles = async (files: FileList | null, preserveRelativePath: boolean) => {
-    if (!files || files.length === 0 || running) return;
+    if (!files || files.length === 0 || sdLockedBySession) return;
     setSdBusy("write");
     setSdMessage("");
     try {
@@ -707,7 +718,7 @@ export function SimulatorDevicePane({
 
   const createSdFolder = async () => {
     const folder = newFolderName.trim();
-    if (!folder || running) return;
+    if (!folder || sdLockedBySession) return;
     setSdBusy("write");
     setSdMessage("");
     try {
@@ -723,7 +734,7 @@ export function SimulatorDevicePane({
   };
 
   const downloadSdFile = async (entry: SimulatorSdEntry) => {
-    if (entry.kind !== "file" || running) return;
+    if (entry.kind !== "file" || sdLockedBySession) return;
     setSdBusy("read");
     setSdMessage("");
     try {
@@ -745,7 +756,7 @@ export function SimulatorDevicePane({
   };
 
   const downloadSdImage = async () => {
-    if (running || !hostBridge.exportSdImage) return;
+    if (sdLockedBySession || !hostBridge.exportSdImage) return;
     setSdBusy("backup");
     setSdMessage("");
     try {
@@ -792,7 +803,7 @@ export function SimulatorDevicePane({
   };
 
   const deleteSdEntry = async (entry: SimulatorSdEntry) => {
-    if (running) return;
+    if (sdLockedBySession) return;
     setSdBusy("delete");
     setSdMessage("");
     setPendingDeleteSdEntry(null);
@@ -808,7 +819,7 @@ export function SimulatorDevicePane({
   };
 
   const requestDeleteSdEntry = (entry: SimulatorSdEntry) => {
-    if (running) return;
+    if (sdLockedBySession) return;
     if (isSystemSdEntry(entry)) {
       setPendingDeleteSdEntry(entry);
       return;
@@ -1012,6 +1023,8 @@ export function SimulatorDevicePane({
     }
   })();
 
+  const hasKnownSdPercent = typeof sdProgress?.percent === "number" && sdProgress.percent > 0;
+
   const sdProgressText = (() => {
     if (!sdProgress) return t("sdBusy");
     const stageLabel =
@@ -1022,7 +1035,7 @@ export function SimulatorDevicePane({
           : sdProgress.stage === "reading"
             ? t("sdStageReading")
             : t("sdStageMounting");
-    const pct = sdProgress.percent !== null ? ` ${sdProgress.percent}%` : "";
+    const pct = hasKnownSdPercent ? ` ${sdProgress.percent}%` : "";
     const bytes =
       typeof sdProgress.loadedBytes === "number" && sdProgress.loadedBytes > 0
         ? typeof sdProgress.totalBytes === "number" && sdProgress.totalBytes > 0
@@ -1372,7 +1385,46 @@ export function SimulatorDevicePane({
 
         <main className="ide-main">
           <div className="ide-stage-viewport">
-            <div ref={deviceStageRef} className={deviceStageClassName} aria-label={t("panelAria")}>
+            <div
+              ref={deviceStageRef}
+              className={deviceStageClassName}
+              aria-label={t("panelAria")}
+              onPointerDown={(event) => {
+                if (panelDisplayScale === 0 || running || event.button !== 0) return;
+                const target = event.target as HTMLElement | null;
+                if (target?.closest("button, a, input, select")) return;
+                const stage = deviceStageRef.current;
+                if (!stage) return;
+                stagePanRef.current = {
+                  pointerId: event.pointerId,
+                  startX: event.clientX,
+                  startY: event.clientY,
+                  scrollLeft: stage.scrollLeft,
+                  scrollTop: stage.scrollTop,
+                };
+                setIsPanningStage(true);
+                event.currentTarget.setPointerCapture(event.pointerId);
+              }}
+              onPointerMove={(event) => {
+                const pan = stagePanRef.current;
+                const stage = deviceStageRef.current;
+                if (!pan || !stage || pan.pointerId !== event.pointerId) return;
+                stage.scrollLeft = pan.scrollLeft - (event.clientX - pan.startX);
+                stage.scrollTop = pan.scrollTop - (event.clientY - pan.startY);
+              }}
+              onPointerUp={(event) => {
+                if (stagePanRef.current?.pointerId === event.pointerId) {
+                  stagePanRef.current = null;
+                  setIsPanningStage(false);
+                }
+              }}
+              onPointerCancel={(event) => {
+                if (stagePanRef.current?.pointerId === event.pointerId) {
+                  stagePanRef.current = null;
+                  setIsPanningStage(false);
+                }
+              }}
+            >
               {error && <pre className="pds-error ide-device-stage__error">{error}</pre>}
               <PanelCanvas
                 ariaLabel={t("panelAria")}
@@ -1491,6 +1543,33 @@ export function SimulatorDevicePane({
             </p>
           </section>
 
+          <section className="ide-inspector__group ide-inspector__group--mobile-location">
+            <div className="ide-inspector__group-head">
+              <h2 className="pds-section-title">{t("simulatedLocationLabel")}</h2>
+              <button
+                type="button"
+                className="pds-btn ide-bottom__action ide-mobile-location__toggle"
+                aria-expanded={mobileLocationOpen}
+                onClick={() => setMobileLocationOpen((open) => !open)}
+              >
+                {t("simulatedCityLondon")} {mobileLocationOpen ? "▴" : "▾"}
+              </button>
+            </div>
+            {mobileLocationOpen && (
+              <div className="ide-mobile-location__details">
+                <dl className="pds-kv ide-location-popover__kv">
+                  <dt>{t("simulatedLocationTzLabel")}</dt>
+                  <dd>Europe/London</dd>
+                  <dt>{t("simulatedLocationCoordsLabel")}</dt>
+                  <dd>51.5074° N, 0.1278° W</dd>
+                  <dt>{t("simulatedLocationClockLabel")}</dt>
+                  <dd>{t("simulatedLocationClockValue")}</dd>
+                </dl>
+                <p className="ide-inspector__hint">{t("simulatedLocationPresetNote")}</p>
+              </div>
+            )}
+          </section>
+
           <section className="ide-inspector__group">
             <div className="ide-inspector__group-head">
               <h2 className="pds-section-title">{t("displayModeLabel")}</h2>
@@ -1545,13 +1624,13 @@ export function SimulatorDevicePane({
                   <div className="ide-progress-track" aria-hidden="true">
                     <div
                       className={
-                        sdProgress?.percent !== null && sdProgress?.percent !== undefined
+                        hasKnownSdPercent
                           ? "ide-progress-fill"
                           : "ide-progress-fill ide-progress-fill--indeterminate"
                       }
                       style={
-                        sdProgress?.percent !== null && sdProgress?.percent !== undefined
-                          ? { width: `${Math.max(8, sdProgress.percent)}%` }
+                        hasKnownSdPercent && sdProgress?.percent !== null && sdProgress?.percent !== undefined
+                          ? { width: `${Math.min(100, sdProgress.percent)}%` }
                           : undefined
                       }
                     />
@@ -1567,7 +1646,7 @@ export function SimulatorDevicePane({
                     <button
                       type="button"
                       className="pds-btn ide-sdcard__action"
-                      disabled={running || sdBusy !== "idle"}
+                      disabled={sdLockedBySession || sdBusy !== "idle"}
                       onClick={() => void downloadSdImage()}
                     >
                       {t("sdButtonDownloadBackup")}
@@ -1575,7 +1654,7 @@ export function SimulatorDevicePane({
                     <button
                       type="button"
                       className="pds-btn ide-sdcard__action"
-                      disabled={running || sdBusy !== "idle"}
+                      disabled={sdLockedBySession || sdBusy !== "idle"}
                       onClick={() => {
                         if (sdImageInputRef.current) sdImageInputRef.current.value = "";
                         sdImageInputRef.current?.click();
@@ -1591,7 +1670,7 @@ export function SimulatorDevicePane({
                     accept=".img,application/octet-stream"
                     onChange={(event) => setPendingSdImage(event.currentTarget.files?.[0] ?? null)}
                   />
-                  {pendingSdImage && !running && !startPending && (
+                  {pendingSdImage && !sdLockedBySession && (
                     <div role="group" aria-label={t("sdButtonImportBackup")} className="ide-sdcard__confirm-box">
                       <p className="ide-inspector__hint">{t("sdImportConfirm")}</p>
                       <p className="ide-inspector__hint">{pendingSdImage.name}</p>
@@ -1622,7 +1701,7 @@ export function SimulatorDevicePane({
                 <button
                   type="button"
                   className="pds-btn ide-sdcard__action"
-                  disabled={running || sdBusy !== "idle" || sdPath === "/"}
+                  disabled={sdLockedBySession || sdBusy !== "idle" || sdPath === "/"}
                   onClick={openSdParent}
                 >
                   {t("sdButtonUp")}
@@ -1630,7 +1709,7 @@ export function SimulatorDevicePane({
                 <button
                   type="button"
                   className="pds-btn ide-sdcard__action"
-                  disabled={running || sdBusy !== "idle"}
+                  disabled={sdLockedBySession || sdBusy !== "idle"}
                   onClick={() => void refreshSdDirectory(sdPath)}
                 >
                   {t("sdButtonRefresh")}
@@ -1640,11 +1719,11 @@ export function SimulatorDevicePane({
                 className={sdDropActive ? "ide-sdcard__dropzone ide-sdcard__dropzone--active" : "ide-sdcard__dropzone"}
                 onDragEnter={(event) => {
                   event.preventDefault();
-                  if (!running) setSdDropActive(true);
+                  if (!sdLockedBySession) setSdDropActive(true);
                 }}
                 onDragOver={(event) => {
                   event.preventDefault();
-                  if (!running) setSdDropActive(true);
+                  if (!sdLockedBySession) setSdDropActive(true);
                 }}
                 onDragLeave={(event) => {
                   if (!event.currentTarget.contains(event.relatedTarget as Node | null)) setSdDropActive(false);
@@ -1652,7 +1731,7 @@ export function SimulatorDevicePane({
                 onDrop={(event) => {
                   event.preventDefault();
                   setSdDropActive(false);
-                  if (!running) void importSdFiles(event.dataTransfer.files, false);
+                  if (!sdLockedBySession) void importSdFiles(event.dataTransfer.files, false);
                 }}
               >
                 <strong>{t("sdDropTitle")}</strong>
@@ -1661,7 +1740,7 @@ export function SimulatorDevicePane({
                   <button
                     type="button"
                     className="pds-btn ide-sdcard__action"
-                    disabled={running || sdBusy !== "idle"}
+                    disabled={sdLockedBySession || sdBusy !== "idle"}
                     onClick={() => fileInputRef.current?.click()}
                   >
                     {t("sdButtonImportFiles")}
@@ -1669,7 +1748,7 @@ export function SimulatorDevicePane({
                   <button
                     type="button"
                     className="pds-btn ide-sdcard__action"
-                    disabled={running || sdBusy !== "idle"}
+                    disabled={sdLockedBySession || sdBusy !== "idle"}
                     onClick={() => folderInputRef.current?.click()}
                   >
                     {t("sdButtonImportFolder")}
@@ -1695,7 +1774,7 @@ export function SimulatorDevicePane({
                 <input
                   className="pds-input ide-sdcard__folder-input"
                   value={newFolderName}
-                  disabled={running || sdBusy !== "idle"}
+                  disabled={sdLockedBySession || sdBusy !== "idle"}
                   placeholder={t("sdNewFolderPlaceholder")}
                   onChange={(event) => setNewFolderName(event.currentTarget.value)}
                   onKeyDown={(event) => {
@@ -1707,7 +1786,7 @@ export function SimulatorDevicePane({
                 <button
                   type="button"
                   className="pds-btn ide-sdcard__create-btn"
-                  disabled={running || sdBusy !== "idle" || newFolderName.trim().length === 0}
+                  disabled={sdLockedBySession || sdBusy !== "idle" || newFolderName.trim().length === 0}
                   onClick={() => void createSdFolder()}
                 >
                   {t("sdButtonCreateFolder")}
@@ -1723,7 +1802,7 @@ export function SimulatorDevicePane({
                   <span>{t("sdShowSystemFiles")}</span>
                 </label>
               </div>
-              {pendingDeleteSdEntry && !running && (
+              {pendingDeleteSdEntry && !sdLockedBySession && (
                 <div className="ide-sdcard__confirm-box" role="alertdialog" aria-label={t("sdDeleteSystemConfirm")}>
                   <p className="ide-inspector__hint">
                     {t("sdDeleteSystemConfirm")}: <strong>{pendingDeleteSdEntry.name}</strong>?
@@ -1759,7 +1838,7 @@ export function SimulatorDevicePane({
                         <button
                           type="button"
                           className="ide-sdcard__entry-name"
-                          disabled={running || sdBusy !== "idle"}
+                          disabled={sdLockedBySession || sdBusy !== "idle"}
                           onClick={() =>
                             entry.kind === "directory" ? openSdDirectory(entry.path) : void downloadSdFile(entry)
                           }
@@ -1778,7 +1857,7 @@ export function SimulatorDevicePane({
                           className="pds-btn pds-btn--ghost pds-btn--icon ide-sdcard__delete"
                           title={t("sdButtonDelete")}
                           aria-label={`${t("sdButtonDelete")} ${entry.name}`}
-                          disabled={running || sdBusy !== "idle"}
+                          disabled={sdLockedBySession || sdBusy !== "idle"}
                           onClick={() => requestDeleteSdEntry(entry)}
                         >
                           ×
@@ -1793,7 +1872,7 @@ export function SimulatorDevicePane({
                   {sdMessage}
                 </p>
               ) : null}
-              {running ? <p className="ide-inspector__hint">{t("sdLockedWhileRunning")}</p> : null}
+              {sdLockedBySession ? <p className="ide-inspector__hint">{t("sdLockedWhileRunning")}</p> : null}
             </section>
           )}
         </aside>
@@ -1843,6 +1922,8 @@ export function SimulatorDevicePane({
                 <dd>Europe/London</dd>
                 <dt>{t("simulatedLocationCoordsLabel")}</dt>
                 <dd>51.5074° N, 0.1278° W</dd>
+                <dt>{t("simulatedLocationClockLabel")}</dt>
+                <dd>{t("simulatedLocationClockValue")}</dd>
               </dl>
               <p className="ide-inspector__hint">{t("simulatedLocationPresetNote")}</p>
               <div className="ide-location-popover__foot">
