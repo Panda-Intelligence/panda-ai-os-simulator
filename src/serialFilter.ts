@@ -2,6 +2,8 @@ const VERBOSE_TRACE_PATTERNS: readonly RegExp[] = [
   /^\[SSD1677\]/i,
   /^\[MOFEI-SIM\]/i,
   /^\[QEMU-DBG\]/i,
+  /^\[DECODE-DIAG\]/i,
+  /^E2E:/i,
   /^\[SPI-(?:CMD|BUF|TX|RX)\]/i,
   /^\[MURPHY\]\s+simulator\s+/i,
   /^\[(?:FT6336U|GT911|CHSC6440|CST816S|GSLX680)\]\s+button\s+/i,

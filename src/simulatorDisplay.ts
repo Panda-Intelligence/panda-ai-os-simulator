@@ -1,3 +1,4 @@
+import type { SimulatorBoard } from "./boards";
 import type { SimulatorFirmwareOption, SimulatorSdEntry } from "./simulatorBridgeTypes";
 import type { SimulatorLocale, SimulatorTranslationKey } from "./i18n";
 
@@ -136,4 +137,31 @@ export function formatSdItemCount(
   }
   const base = visibleCount === 1 ? "1 item" : `${visibleCount} items`;
   return hiddenSystemCount > 0 ? `${base} · ${hiddenSystemCount} system hidden` : base;
+}
+
+export type InspectorBoardSpecs = {
+  primary: string;
+  secondary: string;
+};
+
+export function formatInspectorBoardSpecs(
+  board: Pick<SimulatorBoard, "outputWidth" | "outputHeight" | "framebufferFormat" | "qemu" | "keyMap" | "capabilities">,
+  locale: SimulatorLocale,
+): InspectorBoardSpecs {
+  const isTouch =
+    board.qemu.touchType !== "none" &&
+    (!Array.isArray(board.capabilities) || board.capabilities.includes("input.touch"));
+  const primary = `${board.outputWidth}×${board.outputHeight} · ${board.framebufferFormat} · ${board.qemu.displayType}`;
+  const keyCount = board.keyMap.length;
+  if (locale === "zh-Hans") {
+    const touch = isTouch ? `触控: ${board.qemu.touchType}` : "仅按键";
+    return { primary, secondary: `${touch} · ${keyCount} 个硬件键` };
+  }
+  if (locale === "zh-Hant") {
+    const touch = isTouch ? `觸控: ${board.qemu.touchType}` : "僅按鍵";
+    return { primary, secondary: `${touch} · ${keyCount} 個硬體鍵` };
+  }
+  const touch = isTouch ? `Touch: ${board.qemu.touchType}` : "Keys only";
+  const keys = keyCount === 1 ? "1 key" : `${keyCount} keys`;
+  return { primary, secondary: `${touch} · ${keys}` };
 }

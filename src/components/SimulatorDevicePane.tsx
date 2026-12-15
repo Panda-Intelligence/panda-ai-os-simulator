@@ -35,6 +35,7 @@ import { filterSerialLogLines } from "../serialFilter";
 import {
   detectFirmwareProfile,
   formatFirmwareOptionLabel,
+  formatInspectorBoardSpecs,
   formatSdItemCount,
   isSystemSdEntry,
   mapRpcStatusToTranslationKey,
@@ -92,6 +93,7 @@ export function SimulatorDevicePane({
   const [sidebarOpen, setSidebarOpen] = useState(true);
   const [panelOpen, setPanelOpen] = useState(true);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+  const [locationPopoverOpen, setLocationPopoverOpen] = useState(false);
   const [panelDisplayMode, setPanelDisplayMode] = useState<PanelDisplayMode>("fit");
   const [firmwareName, setFirmwareName] = useState<string | null>(null);
   const [firmwareOptions, setFirmwareOptions] = useState<SimulatorFirmwareOption[]>([]);
@@ -106,12 +108,15 @@ export function SimulatorDevicePane({
   const [pendingDeleteSdEntry, setPendingDeleteSdEntry] = useState<SimulatorSdEntry | null>(null);
   const [pendingSdImage, setPendingSdImage] = useState<File | null>(null);
   const [newFolderName, setNewFolderName] = useState("");
+  const deviceStageRef = useRef<HTMLDivElement | null>(null);
+  const locationControlRef = useRef<HTMLDivElement | null>(null);
   const serialConsoleRef = useRef<HTMLDivElement | null>(null);
   const logEndRef = useRef<HTMLDivElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const folderInputRef = useRef<HTMLInputElement | null>(null);
   const sdImageInputRef = useRef<HTMLInputElement | null>(null);
   const firmwarePathRef = useRef("");
+  const bootTokenRef = useRef(0);
   const boardSwitchTokenRef = useRef(0);
   const buttonClickTailRef = useRef<Promise<void>>(Promise.resolve());
   const pressedPointerButtonsRef = useRef<Set<number>>(new Set());
@@ -174,7 +179,41 @@ export function SimulatorDevicePane({
   const hiddenSystemSdCount = sdEntries.length - visibleSdEntries.length;
 
   const inputHintsText = useMemo(() => formatBoardInputHints(board, locale), [board, locale]);
+  const inspectorSpecs = useMemo(() => formatInspectorBoardSpecs(board, locale), [board, locale]);
   const sdDisplayRoot = browserSdAvailable ? t("sdSandboxLabel") : sdRoot || t("statusSdResolving");
+
+  const recenterStage = useCallback(() => {
+    const stage = deviceStageRef.current;
+    if (!stage) return;
+    stage.scrollLeft = Math.max(0, Math.round((stage.scrollWidth - stage.clientWidth) / 2));
+    stage.scrollTop = Math.max(0, Math.round((stage.scrollHeight - stage.clientHeight) / 2));
+  }, []);
+
+  useEffect(() => {
+    if (panelDisplayScale === 0) return;
+    const rafId = window.requestAnimationFrame(() => {
+      recenterStage();
+    });
+    return () => window.cancelAnimationFrame(rafId);
+  }, [board.id, panelDisplayScale, recenterStage]);
+
+  useEffect(() => {
+    if (!locationPopoverOpen) return;
+    const onPointerDown = (event: MouseEvent) => {
+      if (locationControlRef.current && !locationControlRef.current.contains(event.target as Node)) {
+        setLocationPopoverOpen(false);
+      }
+    };
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") setLocationPopoverOpen(false);
+    };
+    document.addEventListener("mousedown", onPointerDown);
+    window.addEventListener("keydown", onKeyDown);
+    return () => {
+      document.removeEventListener("mousedown", onPointerDown);
+      window.removeEventListener("keydown", onKeyDown);
+    };
+  }, [locationPopoverOpen]);
 
   const applyRpcStatus = useCallback((rpcMethod: string, res: string) => {
     const mapped = mapRpcStatusToTranslationKey(res) ?? mapRpcStatusToTranslationKey(`${rpcMethod}: ${res}`);
@@ -405,12 +444,48 @@ export function SimulatorDevicePane({
     }
   }, [browserSdAvailable, refreshSdDirectory, running, startPending]);
 
+  const syncSerialScroll = useCallback(() => {
+    const serialConsole = serialConsoleRef.current;
+    if (!serialConsole) return;
+    const computedLineHeight = Number.parseFloat(window.getComputedStyle(serialConsole).lineHeight);
+    const lineHeight = Number.isFinite(computedLineHeight) && computedLineHeight > 0 ? computedLineHeight : 18;
+    const remainder = serialConsole.clientHeight > 0 ? Math.round(serialConsole.clientHeight % lineHeight) : 0;
+    if (logEndRef.current) {
+      logEndRef.current.style.height = remainder > 0 ? `${remainder}px` : "0px";
+    }
+    serialConsole.scrollTop = serialConsole.scrollHeight;
+  }, []);
+
+  useEffect(() => {
+    syncSerialScroll();
+  }, [filteredSerial.visibleLines, syncSerialScroll]);
+
   useEffect(() => {
     const serialConsole = serialConsoleRef.current;
-    if (serialConsole) {
-      serialConsole.scrollTop = serialConsole.scrollHeight;
+    if (!serialConsole || typeof ResizeObserver !== "function") return;
+    const observer = new ResizeObserver(() => {
+      syncSerialScroll();
+    });
+    observer.observe(serialConsole);
+    return () => observer.disconnect();
+  }, [panelOpen, syncSerialScroll]);
+
+  const cancelBoot = async () => {
+    bootTokenRef.current += 1;
+    boardSwitchTokenRef.current += 1;
+    setStartPending(false);
+    setRunning(false);
+    setHasRenderedFrame(false);
+    setBootProgress(null);
+    setStatus({ kind: "translation", key: "statusStopped" });
+    try {
+      pressedPointerButtonsRef.current.clear();
+      await hostBridge.releaseButtons().catch(() => false);
+      await hostBridge.stopSim().catch(() => undefined);
+    } catch {
+      // Best-effort abort while boot is in progress.
     }
-  }, [filteredSerial.visibleLines]);
+  };
 
   const quickStartSim = async () => {
     if (!launchAvailable || startPending || sdImportPending.current) {
@@ -419,6 +494,7 @@ export function SimulatorDevicePane({
       }
       return;
     }
+    const bootToken = ++bootTokenRef.current;
     setError(null);
     setHasRenderedFrame(false);
     setBootProgress({ scope: "boot", stage: "fetching_firmware", percent: 8 });
@@ -427,6 +503,12 @@ export function SimulatorDevicePane({
       const hostLocation = createSimulatedLocation();
       const firmwarePath = selectedFirmwarePath;
       const res = await hostBridge.startSim(board.id, firmwarePath, hostLocation);
+      if (bootTokenRef.current !== bootToken) {
+        if (res === "started" || res === "already_running") {
+          void hostBridge.stopSim().catch(() => undefined);
+        }
+        return;
+      }
       applyRpcStatus("start_sim", res);
       if (res === "started" || res === "already_running") {
         firmwarePathRef.current = firmwarePath;
@@ -445,12 +527,15 @@ export function SimulatorDevicePane({
         setStatus({ kind: "translation", key: "statusRuntimeUnavailable" });
       }
     } catch (e) {
+      if (bootTokenRef.current !== bootToken) return;
       const msg = typeof e === "string" ? e : (e as Error).message ?? String(e);
       setError(msg);
       setBootProgress(null);
       setStatus({ kind: "translation", key: "statusStartError" });
     } finally {
-      setStartPending(false);
+      if (bootTokenRef.current === bootToken) {
+        setStartPending(false);
+      }
     }
   };
 
@@ -488,6 +573,7 @@ export function SimulatorDevicePane({
   };
 
   const stopSim = async () => {
+    bootTokenRef.current += 1;
     boardSwitchTokenRef.current += 1;
     setError(null);
     try {
@@ -518,6 +604,7 @@ export function SimulatorDevicePane({
     const wasRunning = running;
     setSelectedBoardId(nextBoard.id);
     setError(null);
+    setLogLines([]);
     firmwarePathRef.current = "";
     setFirmwareName(null);
     setSelectedFirmwarePath("");
@@ -949,8 +1036,14 @@ export function SimulatorDevicePane({
     ? formatSdItemCount(visibleSdEntries.length, hiddenSystemSdCount, locale)
     : "";
 
+  const overlayModifier = panelDisplayScale > 0 ? " panel-screen-overlay--stage-viewport" : "";
+
   const screenOverlay = isBooting ? (
-    <div className="panel-screen-overlay panel-screen-overlay--boot" role="status" aria-live="polite">
+    <div
+      className={`panel-screen-overlay panel-screen-overlay--boot${overlayModifier}`}
+      role="status"
+      aria-live="polite"
+    >
       <div className="panel-screen-overlay__card">
         <div className="panel-screen-overlay__eyebrow">
           {shortSimulatorBoardName(board)} · {board.outputWidth}×{board.outputHeight}
@@ -966,10 +1059,17 @@ export function SimulatorDevicePane({
           {bootStageText}
           {bootElapsedSeconds > 0 ? ` (${bootElapsedSeconds}s)` : ""}
         </p>
+        <button
+          type="button"
+          className="pds-btn panel-screen-overlay__cancel"
+          onClick={() => void (running ? stopSim() : cancelBoot())}
+        >
+          {running ? t("buttonStop") : t("buttonCancel")}
+        </button>
       </div>
     </div>
   ) : !running ? (
-    <div className="panel-screen-overlay panel-screen-overlay--idle">
+    <div className={`panel-screen-overlay panel-screen-overlay--idle${overlayModifier}`}>
       <div className="panel-screen-overlay__card">
         <div className="panel-screen-overlay__eyebrow">
           {shortSimulatorBoardName(board)} · {board.outputWidth}×{board.outputHeight} · {board.framebufferFormat}
@@ -982,10 +1082,11 @@ export function SimulatorDevicePane({
         <button
           type="button"
           className="pds-btn pds-btn--primary panel-screen-overlay__cta"
+          aria-label={t("buttonBootOs")}
           disabled={!launchAvailable || startPending || sdBusy === "restore"}
           onClick={() => void quickStartSim()}
         >
-          {t("buttonBootOs")}
+          {t("buttonQuickLaunch")}
         </button>
         <p className="panel-screen-overlay__locale-note">
           {activeGuestProfile === "latin" ? t("guestLocaleLatinHint") : t("guestLocaleDefaultHint")}
@@ -1069,17 +1170,22 @@ export function SimulatorDevicePane({
 
         <div className="ide-titlebar__actions" aria-label={t("runControlsAria")}>
           <div className="ide-titlebar__primary-actions">
-            {!running ? (
-              <button
-                className="pds-btn pds-btn--primary"
-                disabled={!launchAvailable || startPending || sdBusy === "restore"}
-                onClick={quickStartSim}
-              >
-                {t("buttonQuickLaunch")}
+            {running ? (
+              <button type="button" className="pds-btn pds-btn--danger" onClick={() => void stopSim()}>
+                {t("buttonStop")}
+              </button>
+            ) : startPending ? (
+              <button type="button" className="pds-btn pds-btn--danger" onClick={() => void cancelBoot()}>
+                {t("buttonCancel")}
               </button>
             ) : (
-              <button className="pds-btn pds-btn--danger" disabled={startPending} onClick={stopSim}>
-                {t("buttonStop")}
+              <button
+                type="button"
+                className="pds-btn pds-btn--primary"
+                disabled={!launchAvailable || sdBusy === "restore"}
+                onClick={() => void quickStartSim()}
+              >
+                {t("buttonQuickLaunch")}
               </button>
             )}
             <button
@@ -1212,7 +1318,7 @@ export function SimulatorDevicePane({
 
         {sidebarOpen && (
           <aside className="ide-sidebar ide-sidebar--boards" aria-label={t("devicePickerAria")}>
-            <section className="ide-sidebar__group ide-session-summary">
+            <section className="ide-sidebar__group ide-session-summary" title={selectedFirmwareDisplay}>
               <div className="ide-session-summary__row">
                 <span
                   className={running ? "ide-statusbar__dot ide-statusbar__dot--on" : "ide-statusbar__dot"}
@@ -1222,50 +1328,86 @@ export function SimulatorDevicePane({
                   {statusLabel}
                 </strong>
               </div>
-              <span className="ide-session-summary__firmware" title={selectedFirmwareDisplay}>
-                {selectedFirmwareDisplay}
-              </span>
             </section>
             <section className="ide-sidebar__group ide-sidebar__group--boards">
               <h2 className="pds-section-title">{t("deviceLabel")}</h2>
               <div className="ide-board-list" aria-label={t("devicePickerAria")}>
-                {SIMULATOR_BOARDS.map((candidate) => (
-                  <button
-                    key={candidate.id}
-                    type="button"
-                    className={
-                      candidate.id === board.id ? "ide-board-card ide-board-card--active" : "ide-board-card"
-                    }
-                    disabled={startPending}
-                    onClick={() => handleBoardChange(candidate.id)}
-                  >
-                    <span className="ide-board-card__name">{shortSimulatorBoardName(candidate)}</span>
-                    <span className="ide-board-card__meta">
-                      {candidate.outputWidth}×{candidate.outputHeight} · {candidate.framebufferFormat}
-                    </span>
-                  </button>
-                ))}
+                {SIMULATOR_BOARDS.map((candidate) => {
+                  const isDefault = candidate.id === DEFAULT_SIMULATOR_BOARD_ID;
+                  const roleTag = isDefault
+                    ? t("boardTagDefault")
+                    : candidate.id === "s3wroom"
+                      ? t("boardTagBringUp")
+                      : t("boardTagReference");
+                  return (
+                    <button
+                      key={candidate.id}
+                      type="button"
+                      className={
+                        candidate.id === board.id ? "ide-board-card ide-board-card--active" : "ide-board-card"
+                      }
+                      disabled={startPending}
+                      onClick={() => handleBoardChange(candidate.id)}
+                    >
+                      <span className="ide-board-card__name">{shortSimulatorBoardName(candidate)}</span>
+                      <span className="ide-board-card__meta-row">
+                        <span className="ide-board-card__meta">
+                          {candidate.outputWidth}×{candidate.outputHeight} · {candidate.framebufferFormat}
+                        </span>
+                        <span
+                          className={
+                            isDefault ? "ide-board-card__tag ide-board-card__tag--default" : "ide-board-card__tag"
+                          }
+                        >
+                          {roleTag}
+                        </span>
+                      </span>
+                    </button>
+                  );
+                })}
               </div>
             </section>
           </aside>
         )}
 
         <main className="ide-main">
-          <div className={deviceStageClassName} aria-label={t("panelAria")}>
-            {error && <pre className="pds-error ide-device-stage__error">{error}</pre>}
-            <PanelCanvas
-              ariaLabel={t("panelAria")}
-              hostBridge={hostBridge}
-              board={board}
-              displayScale={panelDisplayScale}
-              locale={locale}
-              screenOverlay={screenOverlay}
-              onFrameRendered={() => {
-                setHasRenderedFrame(true);
-                setBootProgress(null);
-              }}
-              onReset={running ? () => void resetSim() : undefined}
-            />
+          <div className="ide-stage-viewport">
+            <div ref={deviceStageRef} className={deviceStageClassName} aria-label={t("panelAria")}>
+              {error && <pre className="pds-error ide-device-stage__error">{error}</pre>}
+              <PanelCanvas
+                ariaLabel={t("panelAria")}
+                hostBridge={hostBridge}
+                board={board}
+                displayScale={panelDisplayScale}
+                locale={locale}
+                screenOverlay={panelDisplayScale === 0 ? screenOverlay : null}
+                onFrameRendered={() => {
+                  setHasRenderedFrame(true);
+                  setBootProgress(null);
+                }}
+                onReset={running ? () => void resetSim() : undefined}
+              />
+            </div>
+            {panelDisplayScale > 0 && screenOverlay}
+            {panelDisplayScale > 0 && (
+              <div className="ide-stage-zoombar" role="toolbar" aria-label={t("displayModeAria")}>
+                <span className="ide-stage-zoombar__scale">{panelDisplayScale === 2 ? "2×" : "1:1"}</span>
+                <button
+                  type="button"
+                  className="pds-btn ide-stage-zoombar__btn"
+                  onClick={recenterStage}
+                >
+                  {t("stageRecenter")}
+                </button>
+                <button
+                  type="button"
+                  className="pds-btn pds-btn--primary ide-stage-zoombar__btn"
+                  onClick={() => setPanelDisplayMode("fit")}
+                >
+                  {t("stageFitToView")}
+                </button>
+              </div>
+            )}
           </div>
 
           {panelOpen && (
@@ -1292,25 +1434,27 @@ export function SimulatorDevicePane({
                   </label>
                   <button
                     type="button"
-                    className="pds-btn pds-btn--ghost ide-bottom__action"
+                    className="pds-btn ide-bottom__action"
                     onClick={() => {
                       void navigator.clipboard.writeText(filteredSerial.visibleLines.join("\n"));
                     }}
                   >
                     {t("buttonCopyLog")}
                   </button>
-                  <button type="button" className="pds-btn pds-btn--ghost ide-bottom__action" onClick={clearLog}>
+                  <button type="button" className="pds-btn ide-bottom__action" onClick={clearLog}>
                     {t("buttonClearLog")}
                   </button>
                 </div>
               </div>
-              <div ref={serialConsoleRef} className="pds-console ide-bottom__console">
-                {filteredSerial.visibleLines.length === 0 ? (
-                  <span className="pds-console__empty">{t("serialNoOutput")}</span>
-                ) : (
-                  filteredSerial.visibleLines.map((line, i) => <div key={i}>{line || "\u00a0"}</div>)
-                )}
-                <div ref={logEndRef} />
+              <div className="ide-bottom__console-frame">
+                <div ref={serialConsoleRef} className="pds-console ide-bottom__console">
+                  {filteredSerial.visibleLines.length === 0 ? (
+                    <span className="pds-console__empty">{t("serialNoOutput")}</span>
+                  ) : (
+                    filteredSerial.visibleLines.map((line, i) => <div key={i}>{line || "\u00a0"}</div>)
+                  )}
+                  <div ref={logEndRef} />
+                </div>
               </div>
             </section>
           )}
@@ -1318,9 +1462,12 @@ export function SimulatorDevicePane({
 
         <aside className="ide-inspector" aria-label="Inspector">
           <div className="ide-inspector__header">
-            <div>
+            <div className="ide-inspector__title-block">
               <strong>{shortSimulatorBoardName(board)}</strong>
-              <span title={summarizeSimulatorBoard(board)}>{summarizeSimulatorBoard(board)}</span>
+              <span className="ide-inspector__spec-line" title={summarizeSimulatorBoard(board)}>
+                {inspectorSpecs.primary}
+              </span>
+              <span className="ide-inspector__spec-line">{inspectorSpecs.secondary}</span>
             </div>
             <span
               className={running ? "pds-pill pds-pill--running" : "pds-pill"}
@@ -1393,6 +1540,25 @@ export function SimulatorDevicePane({
                 <h2 className="pds-section-title">{t("sdCardTitle")}</h2>
                 {sdCountSummary ? <span className="ide-sdcard__count">{sdCountSummary}</span> : null}
               </div>
+              {sdBusy !== "idle" && (
+                <div className="ide-sdcard__progress ide-sdcard__progress--banner" role="status" aria-live="polite">
+                  <div className="ide-progress-track" aria-hidden="true">
+                    <div
+                      className={
+                        sdProgress?.percent !== null && sdProgress?.percent !== undefined
+                          ? "ide-progress-fill"
+                          : "ide-progress-fill ide-progress-fill--indeterminate"
+                      }
+                      style={
+                        sdProgress?.percent !== null && sdProgress?.percent !== undefined
+                          ? { width: `${Math.max(8, sdProgress.percent)}%` }
+                          : undefined
+                      }
+                    />
+                  </div>
+                  <span className="ide-inspector__hint">{sdProgressText}</span>
+                </div>
+              )}
               <div className="ide-sdcard__path">{sdPath}</div>
               {browserSdTransferAvailable && (
                 <div className="ide-sdcard__transfer">
@@ -1582,23 +1748,7 @@ export function SimulatorDevicePane({
               )}
               <div className="ide-sdcard__list" aria-label={t("sdCardTitle")}>
                 {sdBusy !== "idle" && sdEntries.length === 0 ? (
-                  <div className="ide-sdcard__progress" role="status" aria-live="polite">
-                    <div className="ide-progress-track" aria-hidden="true">
-                      <div
-                        className={
-                          sdProgress?.percent !== null && sdProgress?.percent !== undefined
-                            ? "ide-progress-fill"
-                            : "ide-progress-fill ide-progress-fill--indeterminate"
-                        }
-                        style={
-                          sdProgress?.percent !== null && sdProgress?.percent !== undefined
-                            ? { width: `${Math.max(8, sdProgress.percent)}%` }
-                            : undefined
-                        }
-                      />
-                    </div>
-                    <span className="ide-inspector__hint">{sdProgressText}</span>
-                  </div>
+                  <span className="ide-inspector__hint ide-sdcard__loading-note">{t("sdBusy")}</span>
                 ) : visibleSdEntries.length === 0 ? (
                   <span className="ide-inspector__hint">{t("sdEmpty")}</span>
                 ) : (
@@ -1662,13 +1812,51 @@ export function SimulatorDevicePane({
         <span className="pds-statusbar__item">
           {t("statusSdLabel")}: {sdDisplayRoot}
         </span>
-        <span
-          className="pds-statusbar__item"
-          data-simulated-location="London"
-          title="Europe/London · 51.5074, -0.1278"
-        >
-          {t("simulatedLocationLabel")}: {t("simulatedCityLondon")}
-        </span>
+        <div ref={locationControlRef} className="ide-statusbar__location-wrap">
+          <button
+            type="button"
+            className="pds-statusbar__item ide-statusbar__location-btn"
+            data-simulated-location="London"
+            aria-expanded={locationPopoverOpen}
+            aria-haspopup="dialog"
+            aria-label={t("simulatedLocationInspectAria")}
+            title="Europe/London · 51.5074, -0.1278"
+            onClick={() => setLocationPopoverOpen((open) => !open)}
+          >
+            <span>
+              {t("simulatedLocationLabel")}: {t("simulatedCityLondon")}
+            </span>
+            <span className="ide-statusbar__location-caret" aria-hidden="true">
+              {locationPopoverOpen ? "▴" : "▾"}
+            </span>
+          </button>
+          {locationPopoverOpen && (
+            <div className="ide-location-popover" role="dialog" aria-label={t("simulatedLocationPopoverTitle")}>
+              <div className="ide-location-popover__head">
+                <strong>{t("simulatedLocationPopoverTitle")}</strong>
+                <span className="ide-inspector__badge">{t("simulatedLocationFixedBadge")}</span>
+              </div>
+              <dl className="pds-kv ide-location-popover__kv">
+                <dt>{t("simulatedLocationLabel")}</dt>
+                <dd>{t("simulatedCityLondon")}</dd>
+                <dt>{t("simulatedLocationTzLabel")}</dt>
+                <dd>Europe/London</dd>
+                <dt>{t("simulatedLocationCoordsLabel")}</dt>
+                <dd>51.5074° N, 0.1278° W</dd>
+              </dl>
+              <p className="ide-inspector__hint">{t("simulatedLocationPresetNote")}</p>
+              <div className="ide-location-popover__foot">
+                <button
+                  type="button"
+                  className="pds-btn ide-bottom__action"
+                  onClick={() => setLocationPopoverOpen(false)}
+                >
+                  {t("buttonClose")}
+                </button>
+              </div>
+            </div>
+          )}
+        </div>
         <span className="pds-statusbar__item ide-statusbar__keys" title={inputHintsText}>
           {t("statusKeysLabel")}: {inputHintsText}
         </span>

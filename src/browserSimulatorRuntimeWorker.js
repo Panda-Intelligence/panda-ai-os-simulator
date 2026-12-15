@@ -39,6 +39,8 @@ let running = false;
 let lastBoardId = "mofei";
 let activeSdCard = null;
 let editableSdCard = null;
+let cachedSdTemplate = null;
+const SD_TEMPLATE_CACHE_NAME = "panda-browser-simulator-sd-template-v1";
 let sdCardPersistTimer = null;
 let sdCardPersistPromise = null;
 let sdCardPersistRequested = false;
@@ -616,8 +618,75 @@ async function fetchSdImage(sdImageUrl) {
 }
 
 async function fetchSdTemplateBytes(artifactUrls) {
-  const artifactBytes = await fetchSdImageArtifacts(artifactUrls);
-  return decodeSdImageArtifact(artifactUrls[0], artifactBytes);
+  const artifactIdentity = sdTemplateCacheIdentity(artifactUrls);
+  if (
+    cachedSdTemplate &&
+    cachedSdTemplate.artifactIdentity === artifactIdentity &&
+    cachedSdTemplate.bytes instanceof Uint8Array
+  ) {
+    return cachedSdTemplate.bytes.slice();
+  }
+  const artifactBytes = await fetchSdImageArtifacts(artifactUrls, artifactIdentity);
+  const decoded = await decodeSdImageArtifact(artifactUrls[0], artifactBytes);
+  cachedSdTemplate = {
+    artifactIdentity,
+    bytes: decoded.slice(),
+  };
+  return decoded;
+}
+
+function sdTemplateCacheIdentity(artifactUrls) {
+  const digests = runtimeManifest?.digests && typeof runtimeManifest.digests === "object"
+    ? Object.entries(runtimeManifest.digests)
+      .filter(([key]) => key.startsWith("runtime_qemu_sdImage"))
+      .sort(([a], [b]) => a.localeCompare(b))
+    : [];
+  return JSON.stringify({ urls: artifactUrls, digests });
+}
+
+function sdTemplateCacheRequestUrl(url, artifactIdentity) {
+  const base = typeof self !== "undefined" && self.location?.href ? self.location.href : "https://simulator.local/";
+  const resolved = new URL(url, base);
+  let hash = 0x811c9dc5;
+  for (let i = 0; i < artifactIdentity.length; i += 1) {
+    hash ^= artifactIdentity.charCodeAt(i) & 0xff;
+    hash = Math.imul(hash, 0x01000193) >>> 0;
+  }
+  resolved.searchParams.set("sd-cache-key", hash.toString(16).padStart(8, "0"));
+  return resolved.toString();
+}
+
+async function readCachedSdArtifactPart(cacheKeyUrl) {
+  if (typeof self === "undefined" || !self.caches || typeof self.caches.open !== "function") {
+    return null;
+  }
+  try {
+    const cache = await self.caches.open(SD_TEMPLATE_CACHE_NAME);
+    const matched = await cache.match(cacheKeyUrl);
+    if (!matched || !matched.ok) return null;
+    const buffer = await matched.arrayBuffer();
+    return buffer.byteLength > 0 ? new Uint8Array(buffer) : null;
+  } catch {
+    return null;
+  }
+}
+
+async function writeCachedSdArtifactPart(cacheKeyUrl, bytes) {
+  if (typeof self === "undefined" || !self.caches || typeof self.caches.open !== "function") {
+    return;
+  }
+  try {
+    const cache = await self.caches.open(SD_TEMPLATE_CACHE_NAME);
+    await cache.put(
+      cacheKeyUrl,
+      new Response(bytes.slice(), {
+        status: 200,
+        headers: { "content-type": "application/octet-stream" },
+      }),
+    );
+  } catch {
+    // Cache API quota or private-mode restrictions are non-fatal; keep working from memory.
+  }
 }
 
 function normalizeSdImageArtifactUrls(value) {
@@ -667,21 +736,38 @@ function emitProgress(scope, stage, percent = null, loadedBytes, totalBytes) {
   });
 }
 
-async function fetchSdImageArtifacts(urls) {
+async function fetchSdImageArtifacts(urls, artifactIdentity = JSON.stringify(urls)) {
   const partLoaded = urls.map(() => 0);
   const partTotals = urls.map(() => 0);
-  emitProgress("sd", "downloading", 0, 0, 0);
+  if (typeof emitProgress === "function") emitProgress("sd", "downloading", 0, 0, 0);
   const chunks = await Promise.all(
-    urls.map((url, index) =>
-      fetchBinaryArtifact(url, "SD image artifact", (loaded, total) => {
+    urls.map(async (url, index) => {
+      const cacheKeyUrl = sdTemplateCacheRequestUrl(url, artifactIdentity);
+      const cached = await readCachedSdArtifactPart(cacheKeyUrl);
+      if (cached) {
+        partLoaded[index] = cached.byteLength;
+        partTotals[index] = cached.byteLength;
+        const loadedSum = partLoaded.reduce((acc, value) => acc + value, 0);
+        const totalSum = partTotals.reduce((acc, value) => acc + value, 0);
+        const pct = totalSum > 0 ? Math.min(70, (loadedSum / totalSum) * 70) : null;
+        if (typeof emitProgress === "function") {
+          emitProgress("sd", "downloading", pct, loadedSum, totalSum > 0 ? totalSum : undefined);
+        }
+        return cached;
+      }
+      const downloaded = await fetchBinaryArtifact(url, "SD image artifact", (loaded, total) => {
         partLoaded[index] = loaded;
         if (total > 0) partTotals[index] = total;
         const loadedSum = partLoaded.reduce((acc, value) => acc + value, 0);
         const totalSum = partTotals.reduce((acc, value) => acc + value, 0);
         const pct = totalSum > 0 ? Math.min(70, (loadedSum / totalSum) * 70) : null;
-        emitProgress("sd", "downloading", pct, loadedSum, totalSum > 0 ? totalSum : undefined);
-      }),
-    ),
+        if (typeof emitProgress === "function") {
+          emitProgress("sd", "downloading", pct, loadedSum, totalSum > 0 ? totalSum : undefined);
+        }
+      });
+      await writeCachedSdArtifactPart(cacheKeyUrl, downloaded);
+      return downloaded;
+    }),
   );
   const totalBytes = chunks.reduce((total, chunk) => total + chunk.byteLength, 0);
   const artifactBytes = new Uint8Array(totalBytes);
@@ -690,7 +776,7 @@ async function fetchSdImageArtifacts(urls) {
     artifactBytes.set(chunk, offset);
     offset += chunk.byteLength;
   }
-  emitProgress("sd", "downloading", 70, totalBytes, totalBytes);
+  if (typeof emitProgress === "function") emitProgress("sd", "downloading", 70, totalBytes, totalBytes);
   return artifactBytes;
 }
 
@@ -720,7 +806,7 @@ async function decodeSdImageArtifact(url, bytes) {
       const stream = input.pipeThrough(new DecompressionStream("gzip"));
       reader=stream.getReader();const chunks=[];let total=0;
       let lastReportAt = 0;
-      emitProgress("sd", "decompressing", 72, 0, limit);
+      if (typeof emitProgress === "function") emitProgress("sd", "decompressing", 72, 0, limit);
       while(true) {
         const {value,done}=await reader.read();if(done)break;
         total+=value.byteLength;
@@ -730,11 +816,11 @@ async function decodeSdImageArtifact(url, bytes) {
         if (now - lastReportAt >= 180) {
           lastReportAt = now;
           const pct = 72 + Math.min(26, (total / limit) * 26);
-          emitProgress("sd", "decompressing", pct, total, limit);
+          if (typeof emitProgress === "function") emitProgress("sd", "decompressing", pct, total, limit);
         }
       }
       if(runtimeManifest?.qemuSdRawBytes && total!==runtimeManifest.qemuSdRawBytes)throw new Error("browser_sd_card_decoded_size_mismatch");
-      emitProgress("sd", "reading", 99, total, limit);
+      if (typeof emitProgress === "function") emitProgress("sd", "reading", 99, total, limit);
       const result=new Uint8Array(total);let offset=0;
       for(const chunk of chunks){result.set(chunk,offset);offset+=chunk.length;}
       return result;
