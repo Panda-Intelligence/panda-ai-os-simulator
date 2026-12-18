@@ -218,8 +218,10 @@
         "displayType": "ssd1677-gdeq0426",
         "touchType": "cst816s"
       },
-      "capabilities": ["input.touch", "display.mono1", "frontlight.dual", "storage.sdspi", "time.rtc", "button.power"],
+      "capabilities": ["input.touch", "display.mono1", "storage.sdmmc", "time.rtc", "button.up", "button.down", "button.power"],
       "keyMap": [
+        { "id": 4, "label": "PageUp", "aliases": ["up", "pageup"] },
+        { "id": 5, "label": "PageDown", "aliases": ["down", "pagedown"] },
         { "id": 6, "label": "Power", "aliases": ["select", "power", "pwr", "confirm"] }
       ]
     },

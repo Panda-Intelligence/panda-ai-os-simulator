@@ -84,6 +84,8 @@ export const RAW_CONTROL_PROFILES: Readonly<Record<string, RawControlProfile>> =
   "metalio-eink4": {
     touchEnabled: true,
     controls: [
+      { id: "page-up", label: "Page Up", shortLabel: "PgUp", key: "up", edge: "right-upper", kind: "page" },
+      { id: "page-down", label: "Page Down", shortLabel: "PgDn", key: "down", edge: "right-lower", kind: "page" },
       { id: "power", label: "Power", shortLabel: "Power", key: "select", edge: "top-right", kind: "power" },
     ],
   },

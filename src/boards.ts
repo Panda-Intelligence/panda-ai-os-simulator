@@ -196,7 +196,7 @@ const BOARD_VISUALS: Record<string, SimulatorBoardVisual> = {
     screenRadius: 12,
     shellAccent: "metalio",
     chassisLabel: "MetalIO E-Ink 4 · CST816S Touch",
-    controlCluster: "none",
+    controlCluster: "side-pair",
     powerControl: "top-edge",
   },
   "eego-a4": {
