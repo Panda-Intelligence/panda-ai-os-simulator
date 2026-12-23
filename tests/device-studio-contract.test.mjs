@@ -120,6 +120,27 @@ test("all 11 hardware boards are declared in boards.json, boards.ts, and boardPh
     const board = boards.boards.find((b) => b.id === calibratedId);
     assert.ok(controlMod.exports.getPhysicalControls(board)?.length > 0);
   }
+
+  const metalio = boards.boards.find((b) => b.id === "metalio-eink4");
+  assert.deepEqual(metalio.capabilities, [
+    "input.touch",
+    "display.mono1",
+    "storage.sdmmc",
+    "time.rtc",
+    "button.up",
+    "button.down",
+    "button.power"
+  ]);
+  assert.deepEqual(metalio.keyMap, [
+    { id: 4, label: "PageUp", aliases: ["up", "pageup"] },
+    { id: 5, label: "PageDown", aliases: ["down", "pagedown"] },
+    { id: 6, label: "Power", aliases: ["select", "power", "pwr", "confirm"] }
+  ]);
+  assert.match(boardSource, /"metalio-eink4":\s*\{[\s\S]*?controlCluster:\s*"side-pair"/);
+  assert.deepEqual(
+    Array.from(controlMod.exports.RAW_CONTROL_PROFILES["metalio-eink4"].controls, (c) => c.id),
+    ["page-up", "page-down", "power"]
+  );
 });
 
 test("runtime worker handles mono slicing, captured landscape SSD1677 pixels, and x4pro touch swap", () => {
