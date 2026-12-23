@@ -12,7 +12,7 @@ const source = readFileSync(new URL("src/posDevBridge.ts", root), "utf8")
 const javascript = ts.transpileModule(`function createSimulatedLocation() { return {name:"London",timezone:"Europe%2FLondon",latitude:51.5074,longitude:-0.1278}; }\n${source}`, {
   compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ES2022 },
 }).outputText;
-const { createPosConsoleClient, createPosRuntimeHealthMonitor, applyPosDevBuild, isPosDevBuild } = await import("data:text/javascript;base64," + Buffer.from(javascript).toString("base64"));
+const { createPosConsoleClient, createPosProgressDeadline, createPosRuntimeHealthMonitor, applyPosDevBuild, isPosDevBuild } = await import("data:text/javascript;base64," + Buffer.from(javascript).toString("base64"));
 if (!globalThis.crypto) globalThis.crypto = webcrypto;
 
 function consoleHost(respond) {
@@ -273,12 +273,11 @@ test("browser stages exact package bytes, then requires real capability/install/
   Object.assign(host, {
     async chooseFirmware(board) { assert.equal(board,"mofei"); return "firmware.bin"; },
     async stopSim() { steps.push("stop"); return "stopped"; },
-    async createSdDirectory(board,path) { assert.equal(board,"mofei"); assert.equal(path,"/PandaDev"); steps.push("mkdir"); },
-    async writeSdFile(board,path,actual) { assert.equal(board,"mofei"); assert.equal(path,`/PandaDev/${digest}.pap`); assert.deepEqual(actual,bytes); steps.push("stage"); },
+    async stageStudioPackage(board,path,actual) { assert.equal(board,"mofei"); assert.equal(path,`/PandaDev/${digest}.pap`); assert.deepEqual(actual,bytes); steps.push("stage"); },
     async startSim(board,firmware,location) { assert.equal(board,"mofei"); assert.equal(firmware,"firmware.bin"); assert.equal(location.name,"London"); steps.push("start"); return "started"; },
   });
   await applyPosDevBuild({ schemaVersion:1,revision:1,appId:"ai.pandacat.app.test",version:"1.0.0",board:"mofei",packageDigest:"sha256:"+digest,packageUrl:"/__pos/package/1.pap" }, host, async () => new Response(bytes));
-  assert.deepEqual(steps,["stop","mkdir","stage","start","capabilities","install","open"]);
+  assert.deepEqual(steps,["stop","stage","start","capabilities","install","open"]);
 });
 
 for (const failure of ["stage", "open"]) test(`failed ${failure} restores prior exact package through real install/open protocol`, async () => {
@@ -298,8 +297,7 @@ for (const failure of ["stage", "open"]) test(`failed ${failure} restores prior 
   Object.assign(host,{
     async chooseFirmware() {return "firmware.bin";},
     async stopSim() {running=false;return "stopped";},
-    async createSdDirectory() {},
-    async writeSdFile(_board,path,bytes) { if (++staged===2 && failure==="stage") throw new Error("disk_full"); written.push({path,bytes:Uint8Array.from(bytes)}); },
+    async stageStudioPackage(_board,path,bytes) { if (++staged===2 && failure==="stage") throw new Error("disk_full"); written.push({path,bytes:Uint8Array.from(bytes)}); },
     async startSim() {running=true;return "started";},
   });
   const previous = await applyPosDevBuild(info(original,1),host,async()=>new Response(original));
@@ -388,8 +386,7 @@ test("shared package activation remains pending after open ACK until correlated 
   Object.assign(host, {
     async chooseFirmware() { return "firmware.bin"; },
     async stopSim() { return "stopped"; },
-    async createSdDirectory() {},
-    async writeSdFile() {},
+    async stageStudioPackage() {},
     async startSim() { return "started"; },
   });
   let settled = false;
@@ -433,8 +430,7 @@ function packageFixture(options = {}) {
     async subscribeSimulatorError(handler) { errors.add(handler); return () => errors.delete(handler); },
     async chooseFirmware() { return "firmware.bin"; },
     async stopSim() { steps.push("stop"); return "stopped"; },
-    async createSdDirectory() { steps.push("mkdir"); },
-    async writeSdFile(_board, _path, actual) { steps.push("write"); assert.deepEqual(actual, bytes); },
+    async stageStudioPackage(_board, _path, actual) { steps.push("write"); assert.deepEqual(actual, bytes); },
     async startSim() { steps.push("start"); return "started"; },
   });
   return { host, build, bytes, opened: opened.promise, runtime, steps, errors,
@@ -759,4 +755,31 @@ test("actual unavailable capabilities never dispatch install or open in shared a
   assert.equal(f.host.calls.length, 1);
   assert.match(f.host.calls[0], /:capabilities$/);
   assert.equal(f.host.listenerCount(), 0);
+});
+
+test("progress extends the idle window but repeated status and the overall cap still end the wait", async () => {
+  const queued = (requestId, extra) => ({ schemaVersion: 1, requestId, operation: "install", state: "running", ok: true, terminal: false, ...extra });
+  let polls = 0;
+  const moving = consoleHost(async (line, emit) => {
+    const requestId = line.split(":")[2];
+    if (++polls < 6) emit(queued(requestId, { progress: polls }));
+    else emit({ ...queued(requestId), state: "completed", terminal: true });
+  });
+  assert.equal((await createPosConsoleClient(moving, 250)("install", "/PandaDev/test.pap")).state, "completed");
+  assert.equal(polls, 6);
+  const stuck = consoleHost(async (line, emit) => emit(queued(line.split(":")[2])));
+  await assert.rejects(createPosConsoleClient(stuck, 250)("install", "/PandaDev/test.pap"), /install_timeout/);
+});
+
+test("the wait deadline ignores a suspended page and never exceeds its cap", () => {
+  let now = 0;
+  const deadline = createPosProgressDeadline(1000, () => now);
+  now = 300_000;
+  assert.equal(deadline.remaining(), 1000);
+  now += 900;
+  deadline.progress();
+  now += 900;
+  assert.equal(deadline.remaining(), 100);
+  for (let step = 0; step < 10; step++) { deadline.progress(); now += 900; }
+  assert.ok(deadline.remaining() <= 0);
 });

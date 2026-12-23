@@ -30,9 +30,14 @@ function fixture(onCommand, timeoutMs) {
     async subscribeSimulatorError(handler) { errors.add(handler); return () => errors.delete(handler); },
     async chooseFirmware(board) { calls.push(["firmware", board]); return "firmware.bin"; },
     async stopSim() { calls.push(["stop"]); return "stopped"; },
-    async createSdDirectory(board, path) { calls.push(["mkdir", board, path]); },
-    async writeSdFile(board, path, actual) { calls.push(["write", board, path]); assert.deepEqual(actual, bytes); },
+    async stageStudioPackage(board, path, actual) { calls.push(["write", board, path]); assert.deepEqual(actual, bytes); },
     async startSim() { calls.push(["start"]); return "started"; },
+    async resetSdImage(board) { calls.push(["reset-sd", board]); },
+    async writeSdFile(board, path, _bytes, reserve) { calls.push(["put", board, path, reserve]); },
+    async deleteSdPath(board, path) { calls.push(["remove", board, path]); },
+    async listSdDirectory(_board, path) {
+      return { entries: path === "/" ? [{ name: "Photos", kind: "directory", size: 0 }] : [{ name: "旅行.jpg", kind: "file", size: 7 }] };
+    },
     async sendSerialLine(line) {
       calls.push(["serial", line]);
       const [, , requestId, operation] = line.split(":");
@@ -50,7 +55,7 @@ test("Studio stages exact archive then waits for guest capabilities/install/open
   const f = fixture();
   await f.session.run(request);
   assert.equal(f.snapshots.at(-1).status, "running");
-  assert.deepEqual(f.calls.map(call => call[0]), ["firmware", "stop", "mkdir", "write", "start", "serial", "serial", "serial"]);
+  assert.deepEqual(f.calls.map(call => call[0]), ["firmware", "stop", "write", "start", "serial", "serial", "serial"]);
   assert.equal(f.calls.find(call => call[0] === "write")[2], `/PandaDev/${digest.slice(7)}.pap`);
   assert.equal(f.snapshots.at(-1).packageSha256, digest);
   await f.session.dispose();
@@ -259,4 +264,57 @@ test("Studio preserves actual completed capability refusal as unavailable", asyn
   assert.match(f.snapshots.at(-1).diagnostics.at(-1).message, /package_v2_device_verifier_unavailable/);
   assert.equal(f.calls.filter(call => call[0] === "serial").length, 1);
   await f.session.dispose();
+});
+
+const sdRequest = { channel: contract.STUDIO_SIMULATOR_CHANNEL, type: "sd", requestId: "sd-1", boardId: "mofei-480x800" };
+
+test("a matching Running after the running timeout recovers and removes that error", async () => {
+  const f = fixture(() => {}, 35);
+  await f.session.run(request);
+  assert.equal(f.snapshots.at(-1).status, "failed");
+  const requestId = await f.opened;
+  const event = { requestId, operation: "runtime", state: "running", ok: true, terminal: false, appId: request.appId, version: request.version, packageDigest: digest };
+  f.emit({ ...event, version: "9.9.9" });
+  f.emit({ ...event, requestId: "old_owner" });
+  assert.equal(f.snapshots.at(-1).status, "failed");
+  f.emit(event);
+  assert.equal(f.snapshots.at(-1).status, "running");
+  assert.equal(f.snapshots.at(-1).diagnostics.length, 0);
+  f.emit({ ...event, state: "failed", ok: false, terminal: true, error: "callback_failure" });
+  f.emit(event);
+  assert.equal(f.snapshots.at(-1).status, "failed");
+  await f.session.dispose();
+});
+
+test("resetting the card aborts a run and never saves through a normal stop", async () => {
+  const f = fixture(() => {});
+  const pending = f.session.run(request);
+  await f.opened;
+  f.host.stopSim = async () => { throw new Error("browser_sd_persistence_failed"); };
+  assert.equal((await f.session.sd({ ...sdRequest, action: "reset" })).length, 0);
+  await pending;
+  assert.deepEqual(f.calls.at(-1), ["reset-sd", "mofei"]);
+  assert.equal(f.snapshots.at(-1).status, "stopped");
+  assert.equal(f.listeners.size, 0);
+  await assert.rejects(f.session.sd({ ...sdRequest, boardId: "x4-pro-480x800", action: "reset" }), /simulator_board_unavailable/);
+});
+
+test("test files stop the guest first, stay in their two folders and keep install headroom", async () => {
+  const f = fixture();
+  await f.session.run(request);
+  const files = await f.session.sd({ ...sdRequest, action: "write", directory: "photos", name: "旅行.jpg", bytes });
+  assert.deepEqual(f.calls.slice(-2), [["stop"], ["put", "mofei", "/Photos/旅行.jpg", 20 * 1024 * 1024]]);
+  assert.equal(JSON.stringify(files), JSON.stringify([{ directory: "photos", name: "旅行.jpg", size: 7 }]));
+  await f.session.sd({ ...sdRequest, action: "delete", directory: "study", name: "a.json" });
+  assert.deepEqual(f.calls.at(-1), ["remove", "mofei", "/Study/a.json"]);
+});
+
+test("card requests reject other folders, path tricks and oversized files", () => {
+  const write = { ...sdRequest, action: "write", directory: "photos", name: "a.jpg", bytes };
+  assert.equal(contract.isStudioSdRequest(write), true);
+  assert.equal(contract.isStudioSdRequest({ ...sdRequest, action: "reset" }), true);
+  for (const change of [{ directory: "PandaApps" }, { directory: "constructor" }, { name: "../a" }, { name: ".hidden" }, { name: "a/b" }, { name: "" },
+    { bytes: [] }, { bytes: new Uint8Array(contract.STUDIO_TEST_FILE_MAX_BYTES + 1) }, { action: "format" }, { channel: "other" }, { boardId: "other" }]) {
+    assert.equal(contract.isStudioSdRequest({ ...write, ...change }), false, JSON.stringify(Object.keys(change)));
+  }
 });

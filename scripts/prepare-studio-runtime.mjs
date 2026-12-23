@@ -1,9 +1,10 @@
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { studioSeedFonts } from "./studio-seed-fonts.mjs";
 
 const simulator = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const required = ["--engine-dir", "--mofei-build", "--compact-build", "--source-root", "--output-dir"];
@@ -81,14 +82,16 @@ try {
   copyFileSync(join(ui, "studio.html"), join(ui, "index.html"));
   const seed = options["--seed-image"] || join(work, "seed.img.gz");
   const resources = join(work, "system-resources");
+  const authority = JSON.parse(readFileSync(join(root, "apps/panda-os/tools/default-font-payload.json"), "utf8"));
   if (options["--seed-image"]) {
     const receipt = JSON.parse(readFileSync(seed + ".receipt.json", "utf8"));
-    const authority = JSON.parse(readFileSync(join(root, "apps/panda-os/tools/default-font-payload.json"), "utf8"));
-    const names = new Set([...authority.packs, ...authority.streamSources].map(item => `/.murphy/fonts/${item.file}`));
+    const names = new Set(studioSeedFonts(authority).map(file => `/.murphy/fonts/${file}`));
     if (receipt.kind !== "public-system-resources-studio-seed" || receipt.sha256 !== sha(readFileSync(seed)) || receipt.rawBytes !== 128 * 1024 * 1024
       || receipt.files.length !== names.size || receipt.files.some(item => !names.has(item.path))) throw new Error("studio_seed_receipt_invalid");
   } else {
     run("bash", [join(root, "apps/panda-os/tools/provision-default-fonts.sh"), "--root", resources]);
+    const kept = new Set(studioSeedFonts(authority));
+    for (const file of readdirSync(join(resources, ".murphy/fonts"))) if (!kept.has(file)) rmSync(join(resources, ".murphy/fonts", file));
     run(process.execPath, ["scripts/create-studio-seed.mjs", seed, resources]);
   }
   run(process.execPath, ["scripts/pack-studio-runtime.mjs", "--qemu-dir", qemu, "--ui-dir", ui, "--sd-image", seed, "--output-dir", options["--output-dir"], "--production-root-hex", productionRootPublicKeyHex]);

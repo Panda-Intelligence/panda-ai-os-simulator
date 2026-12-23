@@ -4,7 +4,7 @@ import { browserSimulatorHostBridge } from "../browserSimulatorHostBridge";
 import { browserSimulatorRuntimeHost } from "../browserSimulatorRuntime";
 import { getSimulatorBoard } from "../boards";
 import { PanelCanvas } from "../components/PanelCanvas";
-import { emptyStudioRuntimeSnapshot, isStudioConnectRequest, isStudioResetRequest, isStudioRunRequest, simulatorBoardForStudio, STUDIO_SIMULATOR_CHANNEL, type StudioFrameEvent } from "./contract";
+import { emptyStudioRuntimeSnapshot, isStudioConnectRequest, isStudioResetRequest, isStudioRunRequest, isStudioSdRequest, simulatorBoardForStudio, STUDIO_SIMULATOR_CHANNEL, type StudioFrameEvent, type StudioSdRequest } from "./contract";
 import { StudioSimulatorSession } from "./session";
 import "./studio.css";
 
@@ -16,6 +16,14 @@ function StudioFrame() {
   }), []);
   useEffect(() => {
     const ready = () => parent.postMessage({ channel: STUDIO_SIMULATOR_CHANNEL, type: "ready" } satisfies StudioFrameEvent, location.origin);
+    const answer = async (request: StudioSdRequest) => {
+      const reply = { channel: STUDIO_SIMULATOR_CHANNEL, type: "sd-result", requestId: request.requestId } as const;
+      const event: StudioFrameEvent = await session.sd(request).then(
+        files => ({ ...reply, ok: true as const, files }),
+        error => ({ ...reply, ok: false as const, error: error instanceof Error ? error.message : String(error) }),
+      );
+      parent.postMessage(event, location.origin);
+    };
     const receive = (event: MessageEvent) => {
       if (event.origin !== location.origin || event.source !== parent) return;
       // iframe 可能早于父页面 hydration 就绪，收到连接请求时重新确认，避免一次性通知丢失。
@@ -25,6 +33,7 @@ function StudioFrame() {
         void session.stop().catch(error => console.error("[Studio simulator]", error));
         return;
       }
+      if (isStudioSdRequest(event.data)) { void answer(event.data); return; }
       if (!isStudioRunRequest(event.data)) return;
       const request = event.data;
       if (!crossOriginIsolated) {
