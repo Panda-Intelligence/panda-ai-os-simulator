@@ -1,6 +1,6 @@
 import { romClockLoaderArgs, functionalClockArgs, installUc8253cDevice, uc8253cRgbaToWire } from "./browserQemuPlatform.js";
 import { prepareSimulatedLocationImage } from "./simulatorLocation.ts";
-import { readSdImage, validateSdImageBytes, writeSdImage } from "../public/simulator-runtime/sd-card-store.js";
+import { deleteSdImage, readSdImage, validateSdImageBytes, writeSdImage } from "../public/simulator-runtime/sd-card-store.js";
 import createFatFs, * as FatFs from "js-fatfs";
 import fatFsWasmUrl from "js-fatfs/dist/fatfs.wasm?url";
 
@@ -27,6 +27,9 @@ const SD_CARD_STORE_NAME = "images";
 const SD_CARD_PERSIST_INTERVAL_MS = 15000;
 const SD_CARD_FILE_CHUNK_BYTES = 64 * 1024;
 const SD_CARD_SECTOR_SIZE_DEFAULT = 512;
+const SD_CARD_FULL = "browser_sd_card_full";
+const STUDIO_PACKAGE_DIRECTORY = "/PandaDev";
+const STUDIO_PACKAGE_NAME = /^[0-9a-f]{64}\.pap$/;
 const qemuIpcOwner = { instance: null };
 
 let runtimeManifest = null;
@@ -137,6 +140,12 @@ async function handleCommand(command) {
       return;
     case "deleteSdPath":
       await deleteSdPath(command);
+      return;
+    case "stageStudioPackage":
+      await stageStudioPackage(command);
+      return;
+    case "resetSdImage":
+      await resetSdImage(command);
       return;
     case "exportSdImage":
       await exportSdImage(command);
@@ -1030,11 +1039,72 @@ async function withEditableSdCard(command, mutate, fn) {
   if (!sdCard) {
     throw new Error("browser_sd_card_image_missing");
   }
-  const value = await sdStage("fat_edit", () => withFatFileSystem(sdCard.bytes, fn));
-  if (mutate) {
+  if (!mutate) return sdStage("fat_edit", () => withFatFileSystem(sdCard.bytes, fn));
+  const undo = new Map();
+  try {
+    if (command.type === "stageStudioPackage") invalidateFatFreeCount(sdCard.bytes, undo);
+    const value = await sdStage("fat_edit", () => withFatFileSystem(sdCard.bytes, fn, undo));
     await sdStage("persist", () => persistEditableSdCard(sdCard, command.type));
+    return value;
+  } catch (error) {
+    for (const [offset, bytes] of undo) sdCard.bytes.set(bytes, offset);
+    throw error;
   }
-  return value;
+}
+
+// contract: a guest stopped mid-write leaves a stale FSInfo count; clearing it makes FatFs recount the real FAT.
+function invalidateFatFreeCount(image, undo) {
+  const view = new DataView(image.buffer, image.byteOffset, image.byteLength);
+  if (view.getUint16(22, true) !== 0) return;
+  const sectorSize = view.getUint16(11, true);
+  const offset = view.getUint16(48, true) * sectorSize;
+  if (!offset || view.getUint32(offset, true) !== 0x41615252 || view.getUint32(offset + 484, true) !== 0x61417272) return;
+  undo.set(offset, image.slice(offset, offset + sectorSize));
+  view.setUint32(offset + 488, 0xffffffff, true);
+  view.setUint32(offset + 492, 0xffffffff, true);
+}
+
+async function stageStudioPackage(command) {
+  try {
+    const path = normalizeSdPath(command.path || "/");
+    const name = path.slice(STUDIO_PACKAGE_DIRECTORY.length + 1);
+    if (parentSdPath(path) !== STUDIO_PACKAGE_DIRECTORY || !STUDIO_PACKAGE_NAME.test(name)) {
+      throw new Error("browser_sd_studio_package_path_invalid");
+    }
+    if (!(command.bytes instanceof Uint8Array)) throw new Error("browser_sd_file_bytes_missing");
+    await withEditableSdCard(command, true, (ff) => {
+      ensureFatDirectory(ff, STUDIO_PACKAGE_DIRECTORY);
+      for (const entry of readFatDirectory(ff, STUDIO_PACKAGE_DIRECTORY)) {
+        if (entry.kind === "file" && STUDIO_PACKAGE_NAME.test(entry.name)) removeFatPath(ff, entry.path, false);
+      }
+      writeFatFile(ff, path, command.bytes);
+      return null;
+    });
+    result(command.requestId, true, "studio_package_staged");
+  } catch (error) {
+    result(command.requestId, false, undefined, sdErrorMessage(error));
+  }
+}
+
+async function resetSdImage(command) {
+  try {
+    stopSdCardPersistence();
+    await sdCardPersistPromise?.catch(() => undefined);
+    // contract: the discarded card is never flushed back, even when saving it is what failed.
+    activeSdCard = null;
+    await stopRuntime(command.requestId, false);
+    const boardId = command.boardId || lastBoardId;
+    const storageKeys = [sdImageStorageKey(boardId)];
+    const artifactUrls = normalizeSdImageArtifactUrls(runtimeManifest?.qemuSdImage);
+    if (artifactUrls) storageKeys.push(legacySdImageStorageKey(boardId, artifactUrls));
+    for (const storageKey of storageKeys) {
+      await sdStage("reset", () => deleteSdImage(openSdCardDb, SD_CARD_STORE_NAME, storageKey));
+    }
+    if (editableSdCard?.storageKey === storageKeys[0]) editableSdCard = null;
+    result(command.requestId, true, "sd_image_reset");
+  } catch (error) {
+    result(command.requestId, false, undefined, sdErrorMessage(error));
+  }
 }
 
 async function listSdDirectory(command) {
@@ -1075,7 +1145,7 @@ async function writeSdFile(command) {
       throw new Error("browser_sd_file_bytes_missing");
     }
     await withEditableSdCard(command, true, (ff) => {
-      writeFatFile(ff, path, bytes);
+      writeFatFile(ff, path, bytes, command.reserveBytes);
       return null;
     });
     result(command.requestId, true, "sd_file_written");
@@ -1191,13 +1261,14 @@ async function importSdImage(command) {
   }
 }
 
-async function withFatFileSystem(image, fn) {
+async function withFatFileSystem(image, fn, undo) {
   const ff = await createFatFs({
-    diskio: new RawSdImageDisk(image),
+    diskio: new RawSdImageDisk(image, undo),
     locateFile(path) {
       return path === "fatfs.wasm" ? fatFsWasmUrl : path;
     },
   });
+  ff.sdClusterBytes = image[13] * (image[11] | (image[12] << 8));
   const fatfs = ff.malloc(FatFs.sizeof_FATFS);
   let mounted = false;
   try {
@@ -1213,8 +1284,9 @@ async function withFatFileSystem(image, fn) {
 }
 
 class RawSdImageDisk {
-  constructor(image) {
+  constructor(image, undo) {
     this.image = image;
+    this.undo = undo;
     const sectorSize = image.length >= 13 ? image[11] | (image[12] << 8) : SD_CARD_SECTOR_SIZE_DEFAULT;
     this.sectorSize = sectorSize > 0 ? sectorSize : SD_CARD_SECTOR_SIZE_DEFAULT;
   }
@@ -1242,6 +1314,11 @@ class RawSdImageDisk {
     const byteLength = count * this.sectorSize;
     if (offset < 0 || offset + byteLength > this.image.byteLength) {
       return FatFs.RES_PARERR;
+    }
+    if (this.undo) {
+      for (let position = offset; position < offset + byteLength; position += this.sectorSize) {
+        if (!this.undo.has(position)) this.undo.set(position, this.image.slice(position, position + this.sectorSize));
+      }
     }
     this.image.set(ff.HEAPU8.subarray(buff, buff + byteLength), offset);
     return FatFs.RES_OK;
@@ -1334,12 +1411,13 @@ function readFatFile(ff, path) {
   }
 }
 
-function writeFatFile(ff, path, bytes) {
+function writeFatFile(ff, path, bytes, reserveBytes = 0) {
   if (path === "/") {
     throw new Error("browser_sd_root_is_not_file");
   }
   const parent = parentSdPath(path);
   ensureFatDirectory(ff, parent);
+  assertFatSpace(ff, path, bytes.length, reserveBytes);
   const file = ff.malloc(FatFs.sizeof_FIL);
   const writtenPtr = ff.malloc(4);
   const bufferPtr = ff.malloc(SD_CARD_FILE_CHUNK_BYTES);
@@ -1351,7 +1429,7 @@ function writeFatFile(ff, path, bytes) {
       checkFatResult(ff.f_write(file, bufferPtr, chunk.length, writtenPtr), `write:${path}`);
       const written = ff.getValue(writtenPtr, "i32") >>> 0;
       if (written !== chunk.length) {
-        throw new Error(`browser_sd_short_write:${path}:${written}/${chunk.length}`);
+        throw new Error(`${SD_CARD_FULL}: ${path} short_write=${written}/${chunk.length}`);
       }
     }
     checkFatResult(ff.f_sync(file), `sync:${path}`);
@@ -1361,6 +1439,26 @@ function writeFatFile(ff, path, bytes) {
     ff.free(writtenPtr);
     ff.free(file);
   }
+}
+
+function fatFreeSpace(ff) {
+  const clustersPtr = ff.malloc(4);
+  const fatfsPtr = ff.malloc(4);
+  try {
+    checkFatResult(ff.f_getfree("", clustersPtr, fatfsPtr), "getfree");
+    return (ff.getValue(clustersPtr, "i32") >>> 0) * ff.sdClusterBytes;
+  } finally {
+    ff.free(fatfsPtr);
+    ff.free(clustersPtr);
+  }
+}
+
+function assertFatSpace(ff, path, byteLength, reserveBytes) {
+  const allocated = (size) => Math.ceil(size / ff.sdClusterBytes) * ff.sdClusterBytes;
+  const existing = tryStatFatPath(ff, path);
+  const available = Math.max(0, fatFreeSpace(ff) - reserveBytes + (existing?.kind === "file" ? allocated(existing.size) : 0));
+  const needed = allocated(byteLength);
+  if (needed > available) throw new Error(`${SD_CARD_FULL}: needed=${needed} available=${available}`);
 }
 
 function ensureFatDirectory(ff, path) {
@@ -1480,6 +1578,7 @@ async function sdStage(stage, run) {
   try {
     return await run();
   } catch (error) {
+    if (error instanceof Error && error.message.startsWith(SD_CARD_FULL)) throw error;
     const wrapped = new Error(`browser_sd_${stage}_failed: ${describeStorageError(error)}`);
     wrapped.cause = error;
     throw wrapped;

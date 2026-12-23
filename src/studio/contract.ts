@@ -9,10 +9,12 @@ export type StudioRuntimeDiagnostic = {
   line?: number;
   timestamp: string;
 };
+export type StudioRuntimePhase = "boot" | "install" | "open" | "start";
 export type StudioRuntimeSnapshot = {
   status: "ready" | "preparing" | "running" | "stopped" | "failed" | "unavailable";
   boardId: StudioBoardId;
   packageSha256: string | null;
+  slowPhase?: StudioRuntimePhase;
   posAppLogs: string[];
   diagnostics: StudioRuntimeDiagnostic[];
 };
@@ -28,7 +30,21 @@ export type StudioRunRequest = {
 };
 export type StudioFrameEvent =
   | { channel: typeof STUDIO_SIMULATOR_CHANNEL; type: "ready" }
-  | { channel: typeof STUDIO_SIMULATOR_CHANNEL; type: "snapshot"; runId: string; snapshot: StudioRuntimeSnapshot };
+  | { channel: typeof STUDIO_SIMULATOR_CHANNEL; type: "snapshot"; runId: string; snapshot: StudioRuntimeSnapshot }
+  | StudioSdResult;
+
+export const STUDIO_TEST_FILE_MAX_BYTES = 4 * 1024 * 1024;
+export const STUDIO_TEST_DIRECTORIES = { photos: "/Photos", study: "/Study" } as const;
+export type StudioTestDirectory = keyof typeof STUDIO_TEST_DIRECTORIES;
+export type StudioTestFile = { directory: StudioTestDirectory; name: string; size: number };
+export type StudioSdAction =
+  | { action: "reset" }
+  | { action: "list" }
+  | { action: "write"; directory: StudioTestDirectory; name: string; bytes: Uint8Array }
+  | { action: "delete"; directory: StudioTestDirectory; name: string };
+export type StudioSdRequest = { channel: typeof STUDIO_SIMULATOR_CHANNEL; type: "sd"; requestId: string; boardId: StudioBoardId } & StudioSdAction;
+export type StudioSdResult = { channel: typeof STUDIO_SIMULATOR_CHANNEL; type: "sd-result"; requestId: string }
+  & ({ ok: true; files: StudioTestFile[] } | { ok: false; error: string });
 
 export type StudioResetRequest = { channel: typeof STUDIO_SIMULATOR_CHANNEL; type: "reset"; boardId: StudioBoardId };
 export type StudioConnectRequest = { channel: typeof STUDIO_SIMULATOR_CHANNEL; type: "connect" };
@@ -42,6 +58,22 @@ export function isStudioResetRequest(value: unknown): value is StudioResetReques
   const v = value as Partial<StudioResetRequest> | null;
   return !!v && v.channel === STUDIO_SIMULATOR_CHANNEL && v.type === "reset"
     && ["mofei-480x800", "x4-pro-480x800", "compact-240x416"].includes(v.boardId ?? "");
+}
+
+export function isStudioTestFileName(name: unknown): name is string {
+  return typeof name === "string" && name.length > 0 && name.length <= 128 && !/[\\/:*?"<>|\u0000-\u001f\u007f]/.test(name)
+    && !/^\.|[. ]$/.test(name) && name === name.trim();
+}
+
+export function isStudioSdRequest(value: unknown): value is StudioSdRequest {
+  if (!value || typeof value !== "object") return false;
+  const v = value as Record<string, unknown>;
+  if (v.channel !== STUDIO_SIMULATOR_CHANNEL || v.type !== "sd" || typeof v.requestId !== "string" || !v.requestId || v.requestId.length > 100
+    || typeof v.boardId !== "string" || !["mofei-480x800", "x4-pro-480x800", "compact-240x416"].includes(v.boardId)) return false;
+  if (v.action === "reset" || v.action === "list") return true;
+  if (typeof v.directory !== "string" || !Object.keys(STUDIO_TEST_DIRECTORIES).includes(v.directory) || !isStudioTestFileName(v.name)) return false;
+  return v.action === "delete" || (v.action === "write" && v.bytes instanceof Uint8Array
+    && v.bytes.byteLength > 0 && v.bytes.byteLength <= STUDIO_TEST_FILE_MAX_BYTES);
 }
 
 export function simulatorBoardForStudio(id: StudioBoardId): string | undefined {

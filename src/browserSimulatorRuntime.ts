@@ -62,9 +62,11 @@ export type BrowserSimulatorRuntimeCommand =
   | { type: "peripheralControl"; requestId: number; payload: number[] }
   | { type: "listSdDirectory"; requestId: number; boardId: string; path: string }
   | { type: "readSdFile"; requestId: number; boardId: string; path: string }
-  | { type: "writeSdFile"; requestId: number; boardId: string; path: string; bytes: Uint8Array }
+  | { type: "writeSdFile"; requestId: number; boardId: string; path: string; bytes: Uint8Array; reserveBytes?: number }
   | { type: "createSdDirectory"; requestId: number; boardId: string; path: string }
   | { type: "deleteSdPath"; requestId: number; boardId: string; path: string; recursive?: boolean }
+  | { type: "stageStudioPackage"; requestId: number; boardId: string; path: string; bytes: Uint8Array }
+  | { type: "resetSdImage"; requestId: number; boardId: string }
   | { type: "exportSdImage"; requestId: number; boardId: string }
   | { type: "importSdImage"; requestId: number; boardId: string; bytes: Uint8Array };
 
@@ -104,9 +106,11 @@ type BrowserSimulatorRuntimeAdapter = {
   injectPeripheralControl(payload: number[]): Promise<boolean>;
   listSdDirectory(boardId: string, path: string): Promise<SimulatorSdDirectory>;
   readSdFile(boardId: string, path: string): Promise<SimulatorSdFile>;
-  writeSdFile(boardId: string, path: string, bytes: Uint8Array): Promise<void>;
+  writeSdFile(boardId: string, path: string, bytes: Uint8Array, reserveBytes?: number): Promise<void>;
   createSdDirectory(boardId: string, path: string): Promise<void>;
   deleteSdPath(boardId: string, path: string, recursive?: boolean): Promise<void>;
+  stageStudioPackage(boardId: string, path: string, bytes: Uint8Array): Promise<void>;
+  resetSdImage(boardId: string): Promise<void>;
   exportSdImage(boardId: string): Promise<SimulatorSdImage>;
   importSdImage(boardId: string, bytes: Uint8Array): Promise<void>;
 };
@@ -195,10 +199,11 @@ class UnavailableBrowserSimulatorRuntimeAdapter implements BrowserSimulatorRunti
     throw new Error(BROWSER_SIMULATOR_RUNTIME_UNAVAILABLE);
   }
 
-  async writeSdFile(boardId: string, path: string, bytes: Uint8Array): Promise<void> {
+  async writeSdFile(boardId: string, path: string, bytes: Uint8Array, reserveBytes?: number): Promise<void> {
     void boardId;
     void path;
     void bytes;
+    void reserveBytes;
     throw new Error(BROWSER_SIMULATOR_RUNTIME_UNAVAILABLE);
   }
 
@@ -212,6 +217,18 @@ class UnavailableBrowserSimulatorRuntimeAdapter implements BrowserSimulatorRunti
     void boardId;
     void path;
     void recursive;
+    throw new Error(BROWSER_SIMULATOR_RUNTIME_UNAVAILABLE);
+  }
+
+  async stageStudioPackage(boardId: string, path: string, bytes: Uint8Array): Promise<void> {
+    void boardId;
+    void path;
+    void bytes;
+    throw new Error(BROWSER_SIMULATOR_RUNTIME_UNAVAILABLE);
+  }
+
+  async resetSdImage(boardId: string): Promise<void> {
+    void boardId;
     throw new Error(BROWSER_SIMULATOR_RUNTIME_UNAVAILABLE);
   }
 
@@ -333,13 +350,14 @@ class WorkerBrowserSimulatorRuntimeAdapter implements BrowserSimulatorRuntimeAda
     return parseSdFile(result.data);
   }
 
-  async writeSdFile(boardId: string, path: string, bytes: Uint8Array): Promise<void> {
+  async writeSdFile(boardId: string, path: string, bytes: Uint8Array, reserveBytes?: number): Promise<void> {
     const result = await this.sendCommand({
       type: "writeSdFile",
       requestId: this.allocateRequestId(),
       boardId,
       path,
       bytes,
+      ...(reserveBytes ? { reserveBytes } : {}),
     });
     if (!result.ok) throw this.commandError("writeSdFile", result);
   }
@@ -363,6 +381,26 @@ class WorkerBrowserSimulatorRuntimeAdapter implements BrowserSimulatorRuntimeAda
       recursive,
     });
     if (!result.ok) throw this.commandError("deleteSdPath", result);
+  }
+
+  async stageStudioPackage(boardId: string, path: string, bytes: Uint8Array): Promise<void> {
+    const result = await this.sendCommand({
+      type: "stageStudioPackage",
+      requestId: this.allocateRequestId(),
+      boardId,
+      path,
+      bytes,
+    });
+    if (!result.ok) throw this.commandError("stageStudioPackage", result);
+  }
+
+  async resetSdImage(boardId: string): Promise<void> {
+    const result = await this.sendCommand({
+      type: "resetSdImage",
+      requestId: this.allocateRequestId(),
+      boardId,
+    });
+    if (!result.ok) throw this.commandError("resetSdImage", result);
   }
 
   async exportSdImage(boardId: string): Promise<SimulatorSdImage> {
@@ -595,8 +633,8 @@ export class BrowserSimulatorRuntimeHost {
     return (await this.runtimeAdapter()).readSdFile(boardId, path);
   }
 
-  async writeSdFile(boardId: string, path: string, bytes: Uint8Array): Promise<void> {
-    return (await this.runtimeAdapter()).writeSdFile(boardId, path, bytes);
+  async writeSdFile(boardId: string, path: string, bytes: Uint8Array, reserveBytes?: number): Promise<void> {
+    return (await this.runtimeAdapter()).writeSdFile(boardId, path, bytes, reserveBytes);
   }
 
   async createSdDirectory(boardId: string, path: string): Promise<void> {
@@ -605,6 +643,14 @@ export class BrowserSimulatorRuntimeHost {
 
   async deleteSdPath(boardId: string, path: string, recursive?: boolean): Promise<void> {
     return (await this.runtimeAdapter()).deleteSdPath(boardId, path, recursive);
+  }
+
+  async stageStudioPackage(boardId: string, path: string, bytes: Uint8Array): Promise<void> {
+    return (await this.runtimeAdapter()).stageStudioPackage(boardId, path, bytes);
+  }
+
+  async resetSdImage(boardId: string): Promise<void> {
+    return (await this.runtimeAdapter()).resetSdImage(boardId);
   }
 
   async exportSdImage(boardId: string): Promise<SimulatorSdImage> {

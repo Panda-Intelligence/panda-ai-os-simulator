@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { CHUNK_BYTES, readSdImage, writeSdImage } from "../public/simulator-runtime/sd-card-store.js";
+import { CHUNK_BYTES, deleteSdImage, readSdImage, writeSdImage } from "../public/simulator-runtime/sd-card-store.js";
 
 // Minimal IndexedDB double: one object store, array keys, async request delivery and
 // auto-commit once a transaction has no pending request (like the browser).
@@ -66,7 +66,15 @@ class MemoryIdb {
             owner.puts.push(key);
             owner.values.set(JSON.stringify(key), value);
           }),
-          delete: (key) => request(() => { owner.deletes.push(key); owner.values.delete(JSON.stringify(key)); }),
+          delete: (key) => request(() => {
+            if (key.prefix) {
+              for (const stored of owner.values.keys()) {
+                const parts = JSON.parse(stored);
+                if (Array.isArray(parts) && key.prefix.every((part, index) => parts[index] === part)) owner.values.delete(stored);
+              }
+              return;
+            }
+            owner.deletes.push(key); owner.values.delete(JSON.stringify(key)); }),
         });
         return tx;
       },
@@ -321,3 +329,19 @@ for (const identicalChanges of [false, true]) {
     }
   });
 }
+
+test("deleting one board waits for its pending save and leaves other boards readable", async (t) => {
+  globalThis.IDBKeyRange = { bound: (lower) => ({ prefix: lower }) };
+  t.after(() => { delete globalThis.IDBKeyRange; });
+  const db = new MemoryIdb();
+  const open = () => db.open();
+  const image = makeImage(2);
+  const value = { bytes: image, byteLength: image.byteLength };
+  await writeSdImage(open, "images", "other", value);
+  const kept = db.values.size;
+  const saving = writeSdImage(open, "images", "board", value);
+  await Promise.all([saving, deleteSdImage(open, "images", "board")]);
+  assert.equal(db.values.size, kept);
+  assert.equal(await readSdImage(open, "images", "board"), null);
+  assert.deepEqual((await readSdImage(open, "images", "other")).bytes, image);
+});

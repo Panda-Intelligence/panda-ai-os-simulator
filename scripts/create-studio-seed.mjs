@@ -10,6 +10,7 @@ const resources = process.argv[3];
 if (!output || process.argv.length > 4) throw new Error("Usage: node scripts/create-studio-seed.mjs <new-seed.img.gz> [generated-system-resource-root]");
 const bytes = new Uint8Array(128 * 1024 * 1024);
 const sectorSize = 512;
+const MINIMUM_FREE_BYTES = 32 * 1024 * 1024;
 const ff = await FatFs.create({ diskio: {
   initialize: () => 0,
   status: () => 0,
@@ -30,7 +31,7 @@ const filesystem = ff.malloc(FatFs.sizeof_FATFS);
 try {
   check(ff.f_mkfs("", { fmt: FatFs.FM_FAT32 | FatFs.FM_SFD, n_fat: 1, align: 1, n_root: 0, au_size: 512 }, work, 4096), "format");
   check(ff.f_mount(filesystem, "", 1), "mount");
-  check(ff.f_mkdir("/PandaDev"), "mkdir");
+  for (const directory of ["/PandaDev", "/Photos", "/Study"]) check(ff.f_mkdir(directory), "mkdir");
   const files = [];
   if (resources) {
     check(ff.f_mkdir("/.murphy"), "mkdir-resources");
@@ -49,9 +50,14 @@ try {
       } finally { ff.free(written); ff.free(buffer); ff.free(file); }
     }
   }
+  const clusters = ff.malloc(4), mounted = ff.malloc(4);
+  check(ff.f_getfree("", clusters, mounted), "free-space");
+  const freeBytes = (ff.getValue(clusters, "i32") >>> 0) * 512;
+  ff.free(mounted); ff.free(clusters);
+  if (freeBytes < MINIMUM_FREE_BYTES) throw new Error(`studio_seed_free_space_low: free=${freeBytes} minimum=${MINIMUM_FREE_BYTES}`);
   check(ff.f_unmount(""), "unmount");
   const compressed = gzipSync(bytes, { level: 9 });
   writeFileSync(output, compressed, { flag: "wx" });
-  writeFileSync(output + ".receipt.json", JSON.stringify({ kind: resources ? "public-system-resources-studio-seed" : "empty-studio-fat32-seed", rawBytes: bytes.length, bytes: compressed.length, sha256: createHash("sha256").update(compressed).digest("hex"), files }, null, 2) + "\n", { flag: "wx" });
-  console.log(JSON.stringify({ kind: resources ? "public-system-resources-studio-seed" : "empty-studio-fat32-seed", rawBytes: bytes.length, bytes: compressed.length, sha256: createHash("sha256").update(compressed).digest("hex"), systemResourceFiles: files.length }));
+  writeFileSync(output + ".receipt.json", JSON.stringify({ kind: resources ? "public-system-resources-studio-seed" : "empty-studio-fat32-seed", rawBytes: bytes.length, freeBytes, bytes: compressed.length, sha256: createHash("sha256").update(compressed).digest("hex"), files }, null, 2) + "\n", { flag: "wx" });
+  console.log(JSON.stringify({ kind: resources ? "public-system-resources-studio-seed" : "empty-studio-fat32-seed", rawBytes: bytes.length, freeBytes, bytes: compressed.length, sha256: createHash("sha256").update(compressed).digest("hex"), systemResourceFiles: files.length }));
 } finally { ff.free(filesystem); ff.free(work); }

@@ -66,3 +66,21 @@ Raw transfer is an optional browser host capability. The Tauri bridge does not
 emulate it with a native path; it leaves the optional methods absent. The
 browser UI renders the transfer controls only when the browser capability is
 present, while existing native simulator controls remain unchanged.
+
+## Studio package staging, reset and test files
+
+Studio stages each signed package with one `stageStudioPackage` command. It
+removes earlier `/PandaDev/<sha256>.pap` files, recounts free clusters instead
+of trusting the FSInfo sector, writes the new package and saves once. Every
+card edit is transactional: a failed write or a failed save restores the bytes
+that were there before. A write that cannot fit fails with
+`browser_sd_card_full: needed=<bytes> available=<bytes>`.
+
+`resetSdImage` is the only operation that discards user bytes. It stops the
+guest without saving, then deletes the stored image of that one board. The next
+start uses the current template. It is sent only after the user confirms.
+
+Studio test files live in `/Photos` and `/Study` on the browser card. They stay
+in this origin, are at most 4 MiB each and leave 20 MiB free for installs and
+app data. The Studio template contains both folders and must leave at least
+32 MiB free; it omits optional reader packs and the unopened stream source.

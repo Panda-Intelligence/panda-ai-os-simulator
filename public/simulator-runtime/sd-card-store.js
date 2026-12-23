@@ -196,3 +196,23 @@ async function writeSdImageSnapshot(openDb,storeName,key,value,chunks,generation
     return;
   }
 }
+
+export async function deleteSdImage(openDb,storeName,key){
+  const probe=await openDb();
+  const identity=JSON.stringify([probe.name,storeName,key]);
+  probe.close();
+  const remove=(sdImageWriteTails.get(identity)??Promise.resolve()).catch(()=>undefined).then(async()=>{
+    const db=await openDb();
+    return new Promise((resolve,reject)=>{
+      const tx=db.transaction(storeName,"readwrite"),store=tx.objectStore(storeName);
+      tx.oncomplete=()=>{db.close();resolve();};
+      tx.onerror=tx.onabort=()=>{db.close();reject(tx.error||new Error("browser_sd_delete_failed"));};
+      store.delete(key);
+      store.delete(metaKey(key));
+      const [prefix]=chunkKey(key,"",0);
+      store.delete(IDBKeyRange.bound([prefix,key],[prefix,key,[]]));
+    });
+  });
+  sdImageWriteTails.set(identity,remove);
+  try{await remove;}finally{if(sdImageWriteTails.get(identity)===remove)sdImageWriteTails.delete(identity);}
+}
